@@ -39,24 +39,30 @@ name = "aw-client"
 version = "0.5.15"
 description = "Client library for ActivityWatch"
 optional = false
-python-versions = "<4.0,>=3.8"
+python-versions = "^3.8"
 groups = ["main"]
-files = [
-    {file = "aw_client-0.5.15-py3-none-any.whl", hash = "sha256:2d2a61d1d75e29d1e850aca1bc3390f40536929d361c7a891ed9fb394844ad50"},
-    {file = "aw_client-0.5.15.tar.gz", hash = "sha256:d6b0aeae82ded2dc0469b29109068d01ddf9e4195a5b7b8055849173b5edff7e"},
-]
+files = []
+develop = false
 
 [package.dependencies]
-aw-core = ">=0.5.16,<0.6.0"
-click = ">=8.0,<9.0"
+aw-core = ">=0.5.16,<0.7"
+click = "^8.0"
 persist-queue = "*"
 requests = "*"
 tabulate = "*"
+tomlkit = "*"
 typing-extensions = "*"
+tzdata = {version = "*", markers = "sys_platform == \"win32\""}
+
+[package.source]
+type = "git"
+url = "https://github.com/ActivityWatch/aw-client.git"
+reference = "b316db4b572ad79babd3d11275cbb5646325ca3c"
+resolved_reference = "b316db4b572ad79babd3d11275cbb5646325ca3c"
 
 [[package]]
 name = "aw-core"
-version = "0.5.18"
+version = "0.6.0"
 description = "Core library for ActivityWatch"
 optional = false
 python-versions = "^3.8"
@@ -80,8 +86,8 @@ tomlkit = "*"
 [package.source]
 type = "git"
 url = "https://github.com/ActivityWatch/aw-core.git"
-reference = "4496e2eec94af4ccf04b13be38d76d8eaaa49725"
-resolved_reference = "4496e2eec94af4ccf04b13be38d76d8eaaa49725"
+reference = "13930f2604170b6a56e94b33faa94001f75f2679"
+resolved_reference = "13930f2604170b6a56e94b33faa94001f75f2679"
 
 [[package]]
 name = "black"
@@ -1153,6 +1159,19 @@ files = [
 ]
 
 [[package]]
+name = "tzdata"
+version = "2026.6"
+description = "Provider of IANA time zone data"
+optional = false
+python-versions = ">=2"
+groups = ["main"]
+markers = "sys_platform == \"win32\""
+files = [
+    {file = "tzdata-2026.6-py2.py3-none-any.whl", hash = "sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec"},
+    {file = "tzdata-2026.6.tar.gz", hash = "sha256:85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d"},
+]
+
+[[package]]
 name = "urllib3"
 version = "2.0.7"
 description = "HTTP library with thread-safe connection pooling, file post, and more."
@@ -1212,4 +1231,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.9"
-content-hash = "cc43f6606ab20a8349a2df8a343db169a48d826c5cfe42c67e74ede4d7a5b1f7"
+content-hash = "71ede75cb498a02436eb0bde520d2fa2a3045c04319902fdad2bdf760fc744ea"

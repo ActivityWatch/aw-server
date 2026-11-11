@@ -339,9 +339,7 @@ class ServerAPI:
     @_serialized
     def import_all(self, buckets: Dict[str, Any]):
         if not isinstance(buckets, dict):
-            raise TypeError(
-                "'buckets' must be an object mapping bucket IDs to buckets"
-            )
+            raise TypeError("'buckets' must be an object mapping bucket IDs to buckets")
         # Import bypasses REST's event parser. Repair before any writes so
         # colliding keys cannot create a bucket that later fails to serialize.
         try:

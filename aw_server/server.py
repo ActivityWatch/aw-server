@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
@@ -184,6 +185,26 @@ def _start(
             use_reloader=False,
             threaded=True,
         )
+    except SystemExit as e:
+        # werkzeug handles bind failures itself: it prints the error to stderr
+        # and calls sys.exit(1). aw-qt spawns modules without a console, so that
+        # message is lost; log the likely cause before the process exits.
+        if e.code not in (None, 0):
+            logger.error(
+                f"Server failed to start: could not bind to {host}:{port}. "
+                "The port may be in use by another program, or blocked by the "
+                "operating system."
+            )
+            if sys.platform == "win32":
+                logger.error(
+                    "On Windows this is often caused by Hyper-V/WSL reserving a "
+                    "range of ports. Check with `netsh interface ipv4 show "
+                    "excludedportrange protocol=tcp`. To reserve the port for "
+                    f"ActivityWatch, run `net stop winnat`, `netsh interface ipv4 "
+                    f"add excludedportrange protocol=tcp startport={port} "
+                    "numberofports=1`, then `net start winnat` as administrator."
+                )
+        raise
     except OSError as e:
         logger.exception(e)
         raise e

@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import logging
 import random
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -11,6 +12,7 @@ from aw_core.models import Event
 from werkzeug.http import parse_options_header
 
 from aw_server.exceptions import NotFound
+from aw_server.server import _start
 
 
 @pytest.fixture()
@@ -702,3 +704,22 @@ def test_bucket_check_does_not_mask_operation_errors(isolated_api, monkeypatch):
     monkeypatch.setattr(api.db["test"], "get", Mock(side_effect=KeyError("event data")))
     with pytest.raises(KeyError, match="event data"):
         api.get_events("test")
+
+
+def test_start_logs_bind_failure(monkeypatch, caplog):
+    """A failed bind must be explained in the log, not just printed to stderr."""
+
+    class FailingApp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, *args, **kwargs):
+            raise SystemExit(1)
+
+    monkeypatch.setattr("aw_server.server.AWFlask", FailingApp)
+    caplog.set_level(logging.ERROR)
+
+    with pytest.raises(SystemExit):
+        _start(None, "127.0.0.1", 5600)
+
+    assert "could not bind to 127.0.0.1:5600" in caplog.text

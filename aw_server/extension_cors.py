@@ -83,6 +83,9 @@ def anchor_origin_pattern(pattern: str) -> str:
     """
     if pattern == "*" or not any(char in pattern for char in _REGEX_CHARS):
         return pattern
+    # Reject malformed input before wrapping: unmatched parentheses could otherwise
+    # escape the generated group and turn an invalid pattern into an allow-all.
+    re.compile(pattern, flags=re.IGNORECASE)
     # Global inline flags such as ``(?i)`` must stay at the start of the regex.
     end = 0
     verbose = False

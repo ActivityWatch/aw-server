@@ -1,5 +1,7 @@
 """Configured ``cors_origins`` patterns must match a whole origin, not a prefix."""
 
+import re
+
 import pytest
 
 from aw_server.server import AWFlask
@@ -41,6 +43,15 @@ def test_import_check_uses_whole_origin_match(client):
         headers={"Origin": "https://example.com.other.test"},
     )
     assert r.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [r"https://a\.example)|(.*", r"(?x)https://a\.example)|(.*"],
+)
+def test_malformed_pattern_is_rejected_before_it_can_allow_all_origins(pattern):
+    with pytest.raises(re.error):
+        AWFlask(_HOST, testing=True, cors_origins=[pattern])
 
 
 def test_builtin_extension_wildcard_still_matches():

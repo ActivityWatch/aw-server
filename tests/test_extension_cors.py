@@ -3,6 +3,7 @@
 import pytest
 
 from aw_server.extension_cors import (
+    anchor_origin_pattern,
     _is_allowed,
     _is_allowed_path,
     _matches_configured_origin,
@@ -122,10 +123,50 @@ def test_extension_blocked(client, method, path):
         (r"moz-extension://[a-f0-9]+", "moz-extension://aabbcc", True),
         (r"moz-extension://[0-9]+", "moz-extension://aabbcc", False),
         ("moz-extension://other", "moz-extension://aabbcc", False),
+        # Patterns match the whole origin, not a prefix of it
+        (r"moz-extension://[a-f]+", "moz-extension://aabbcc0", False),
+        ("https://example.com/*", "https://example.com", True),
+        ("https://example.com/*", "https://example.com.other.test", False),
     ],
 )
 def test_matches_configured_origin(pattern, origin, expected):
     assert _matches_configured_origin(origin, pattern) is expected
+
+
+@pytest.mark.parametrize(
+    "pattern,origin,expected",
+    [
+        ("https://example.com/*", "https://example.com", True),
+        ("https://example.com/*", "https://example.com.other.test", False),
+        # Leading global flags stay valid after anchoring
+        ("(?i)https://EXAMPLE.com/*", "https://example.com", True),
+        ("(?i)https://example.com/*", "https://example.com.other.test", False),
+        (r"(?x) (?i)https://example\.com", "https://EXAMPLE.com", True),
+        ("(?x)# flags\n(?i)https://example.com", "https://EXAMPLE.com", True),
+        (r"(?# flags)(?i)https://example\.com", "https://EXAMPLE.com", True),
+        ("(?x)# only a comment", "", True),
+        (r"(?x) (?i)https://example\.com", "https://example.com.other", False),
+        # A verbose trailing comment must not consume the wrapper's closing group.
+        (
+            "(?x)moz-extension://aabbcc # trusted extension",
+            "moz-extension://aabbcc",
+            True,
+        ),
+        (
+            "(?x)moz-extension://aabbcc # trusted extension",
+            "moz-extension://aabbccd",
+            False,
+        ),
+    ],
+)
+def test_anchored_pattern_matches_whole_origin(pattern, origin, expected):
+    anchored = anchor_origin_pattern(pattern)
+    assert _matches_configured_origin(origin, anchored) is expected
+
+
+@pytest.mark.parametrize("pattern", ["*", "https://example.com"])
+def test_anchor_leaves_wildcard_and_plain_origins_alone(pattern):
+    assert anchor_origin_pattern(pattern) == pattern
 
 
 def test_regex_configured_extension_origin_bypasses_scope_guard():

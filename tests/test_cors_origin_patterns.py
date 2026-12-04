@@ -55,3 +55,17 @@ def test_pattern_with_leading_flags_still_works():
     ).test_client()
     assert _allowed_origin(client, "https://example.com") == "https://example.com"
     assert _allowed_origin(client, "https://example.com.other.test") is None
+
+
+def test_verbose_extension_pattern_with_trailing_comment():
+    origin = "moz-extension://aabbcc"
+    client = AWFlask(
+        _HOST,
+        testing=True,
+        cors_origins=["(?x)moz-extension://aabbcc # trusted extension"],
+    ).test_client()
+    assert _allowed_origin(client, origin) == origin
+    assert client.get("/api/0/export", headers={"Origin": origin}).status_code != 403
+    assert (
+        client.get("/api/0/export", headers={"Origin": origin + "d"}).status_code == 403
+    )

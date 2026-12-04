@@ -86,7 +86,9 @@ def anchor_origin_pattern(pattern: str) -> str:
     # Global inline flags such as ``(?i)`` must stay at the start of the regex.
     match = _LEADING_FLAGS.match(pattern)
     flags = match.group(0) if match else ""
-    return f"{flags}(?:{pattern[len(flags):]})\\Z"
+    # In verbose mode a trailing # comment must end before our closing group.
+    comment_end = "\n" if "x" in flags else ""
+    return f"{flags}(?:{pattern[len(flags):]}{comment_end})\\Z"
 
 
 def _matches_configured_origin(origin: str, pattern: str) -> bool:

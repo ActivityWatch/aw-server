@@ -137,7 +137,10 @@ def _config_cors(cors_origins: List[str], testing: bool):
 
     # Capture user-configured origins before appending the built-in wildcard.
     # extension_cors uses this list to exempt explicit opt-ins from scope narrowing.
-    user_origins = list(cors_origins)
+    # Anchor them so a configured pattern cannot match a longer lookalike origin;
+    # flask-cors, the extension guard and the import check all use this list.
+    user_origins = [extension_cors.anchor_origin_pattern(o) for o in cors_origins]
+    cors_origins = list(user_origins)
     # /api/0/import checks Origin against these itself (see rest.py).
     current_app.config["AW_CORS_USER_ORIGINS"] = user_origins
 

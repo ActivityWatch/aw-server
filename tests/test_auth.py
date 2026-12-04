@@ -20,6 +20,25 @@ def test_non_string_api_key_disables_auth(raw_key):
     assert _coerce_api_key(raw_key) == ""
 
 
+@pytest.mark.parametrize("raw_key", [True, 0, 12345, ["k"]])
+def test_non_string_api_key_logs_a_warning(raw_key, caplog):
+    """Disabling auth on a non-string key must not happen silently."""
+    from aw_server.main import _coerce_api_key
+
+    with caplog.at_level("WARNING", logger="aw_server.main"):
+        _coerce_api_key(raw_key)
+    assert any("api_key" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("raw_key", ["", "secret"])
+def test_string_api_key_does_not_warn(raw_key, caplog):
+    from aw_server.main import _coerce_api_key
+
+    with caplog.at_level("WARNING", logger="aw_server.main"):
+        assert _coerce_api_key(raw_key) == raw_key
+    assert not caplog.records
+
+
 KEY = "test-secret-key"
 
 

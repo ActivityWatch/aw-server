@@ -122,6 +122,10 @@ def test_extension_blocked(client, method, path):
         (r"moz-extension://[a-f0-9]+", "moz-extension://aabbcc", True),
         (r"moz-extension://[0-9]+", "moz-extension://aabbcc", False),
         ("moz-extension://other", "moz-extension://aabbcc", False),
+        # Patterns match the whole origin, not a prefix of it
+        (r"moz-extension://[a-f]+", "moz-extension://aabbcc0", False),
+        ("https://example.com/*", "https://example.com", True),
+        ("https://example.com/*", "https://example.com.other.test", False),
     ],
 )
 def test_matches_configured_origin(pattern, origin, expected):

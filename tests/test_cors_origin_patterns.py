@@ -1,0 +1,49 @@
+"""Configured ``cors_origins`` patterns must match a whole origin, not a prefix."""
+
+import pytest
+
+from aw_server.server import AWFlask
+
+_HOST = "127.0.0.1"
+_PATTERN = "https://example.com/*"
+
+
+@pytest.fixture(scope="module")
+def client():
+    return AWFlask(_HOST, testing=True, cors_origins=[_PATTERN]).test_client()
+
+
+def _allowed_origin(client, origin):
+    r = client.get("/api/0/info", headers={"Origin": origin})
+    return r.headers.get("Access-Control-Allow-Origin")
+
+
+def test_configured_pattern_allows_its_origin(client):
+    assert _allowed_origin(client, "https://example.com") == "https://example.com"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://example.com.other.test",
+        "https://example.comx",
+        "https://example.com:8443",
+    ],
+)
+def test_configured_pattern_does_not_match_a_longer_origin(client, origin):
+    assert _allowed_origin(client, origin) is None
+
+
+def test_import_check_uses_whole_origin_match(client):
+    r = client.post(
+        "/api/0/import",
+        json={"buckets": {}},
+        headers={"Origin": "https://example.com.other.test"},
+    )
+    assert r.status_code == 403
+
+
+def test_builtin_extension_wildcard_still_matches():
+    client = AWFlask(_HOST, testing=True).test_client()
+    origin = "moz-extension://aabbccddeeff00112233445566778899"
+    assert _allowed_origin(client, origin) == origin

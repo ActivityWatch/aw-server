@@ -29,6 +29,11 @@ def _coerce_api_key(raw: object) -> str:
     """
     if isinstance(raw, str):
         return raw
+    logger.warning(
+        "Ignoring non-string api_key of type %s: API key authentication is "
+        "DISABLED. Quote the key in the config file to enable it.",
+        type(raw).__name__,
+    )
     return ""
 
 

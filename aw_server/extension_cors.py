@@ -99,8 +99,12 @@ def anchor_origin_pattern(pattern: str) -> str:
         elif verbose and pattern[end] == "#":
             newline = pattern.find("\n", end)
             end = len(pattern) if newline == -1 else newline + 1
-        elif pattern.startswith("(?#", end) and ")" in pattern[end:]:
-            end = pattern.index(")", end) + 1
+        elif pattern.startswith("(?#", end):
+            end += 3
+            # The input was compiled above, so an unescaped closing ')' exists.
+            while pattern[end] != ")":
+                end += 2 if pattern[end] == "\\" else 1
+            end += 1
         else:
             break
     # Verbose comments must end before our opening and closing groups.

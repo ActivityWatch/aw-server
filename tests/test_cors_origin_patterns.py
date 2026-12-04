@@ -68,6 +68,26 @@ def test_pattern_with_leading_flags_still_works():
     assert _allowed_origin(client, "https://example.com.other.test") is None
 
 
+@pytest.mark.parametrize("scheme", ["https://", "moz-extension://"])
+def test_escaped_parenthesis_in_leading_comment_keeps_whole_origin_match(scheme):
+    origin = scheme + "example.com"
+    pattern = r"(?# trusted \) origin)(?x)" + scheme + r"example\.com # trusted host"
+    client = AWFlask(_HOST, testing=True, cors_origins=[pattern]).test_client()
+    assert _allowed_origin(client, origin) == origin
+    if scheme == "moz-extension://":
+        assert (
+            client.get("/api/0/export", headers={"Origin": origin}).status_code != 403
+        )
+        assert (
+            client.get(
+                "/api/0/export", headers={"Origin": origin + ".attacker.test"}
+            ).status_code
+            == 403
+        )
+    else:
+        assert _allowed_origin(client, origin + ".attacker.test") is None
+
+
 def test_verbose_extension_pattern_with_trailing_comment():
     origin = "moz-extension://aabbcc"
     client = AWFlask(

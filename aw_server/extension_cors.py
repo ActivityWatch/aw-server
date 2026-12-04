@@ -69,6 +69,7 @@ def register(app: Flask, user_origins: List[str]) -> None:
 
 # flask-cors 4 treats a configured origin containing any of these as a regex.
 _REGEX_CHARS = "*\\]?$^[()"
+_LEADING_FLAGS = re.compile(r"(?:\(\?[aiLmsux]+\))*")
 
 
 def anchor_origin_pattern(pattern: str) -> str:
@@ -82,7 +83,10 @@ def anchor_origin_pattern(pattern: str) -> str:
     """
     if pattern == "*" or not any(char in pattern for char in _REGEX_CHARS):
         return pattern
-    return f"(?:{pattern})\\Z"
+    # Global inline flags such as ``(?i)`` must stay at the start of the regex.
+    match = _LEADING_FLAGS.match(pattern)
+    flags = match.group(0) if match else ""
+    return f"{flags}(?:{pattern[len(flags):]})\\Z"
 
 
 def _matches_configured_origin(origin: str, pattern: str) -> bool:

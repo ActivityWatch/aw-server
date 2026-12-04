@@ -47,3 +47,11 @@ def test_builtin_extension_wildcard_still_matches():
     client = AWFlask(_HOST, testing=True).test_client()
     origin = "moz-extension://aabbccddeeff00112233445566778899"
     assert _allowed_origin(client, origin) == origin
+
+
+def test_pattern_with_leading_flags_still_works():
+    client = AWFlask(
+        _HOST, testing=True, cors_origins=["(?i)https://EXAMPLE.com/*"]
+    ).test_client()
+    assert _allowed_origin(client, "https://example.com") == "https://example.com"
+    assert _allowed_origin(client, "https://example.com.other.test") is None

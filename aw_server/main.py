@@ -51,11 +51,10 @@ def main():
         log_file=True,
     )
 
-    if settings.invalid_api_key_type is not None:
+    if settings.invalid_api_key:
         logger.warning(
-            "Ignoring non-string api_key of type %s: API key authentication is "
-            "DISABLED. Quote the key in the config file to enable it.",
-            settings.invalid_api_key_type,
+            "Ignoring non-string api_key: API key authentication is DISABLED. "
+            "Quote the key in the config file to enable it."
         )
 
     logger.info(f"Using storage method: {settings.storage}")
@@ -166,10 +165,8 @@ def parse_settings():
         config[section].get("query_max_events", DEFAULT_QUERY_MAX_EVENTS)
     )
     raw_api_key = config[section].get("auth", {}).get("api_key", "")
-    # Keep only the type for the startup warning, emitted after logging is ready.
-    settings.invalid_api_key_type = (
-        None if isinstance(raw_api_key, str) else type(raw_api_key).__name__
-    )
+    # Defer the warning until logging is ready; never pass config data to it.
+    settings.invalid_api_key = not isinstance(raw_api_key, str)
     settings.api_key = _coerce_api_key(raw_api_key)
     settings.profile = profile
     settings.testing = testing

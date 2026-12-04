@@ -141,6 +141,11 @@ def test_matches_configured_origin(pattern, origin, expected):
         # Leading global flags stay valid after anchoring
         ("(?i)https://EXAMPLE.com/*", "https://example.com", True),
         ("(?i)https://example.com/*", "https://example.com.other.test", False),
+        (r"(?x) (?i)https://example\.com", "https://EXAMPLE.com", True),
+        ("(?x)# flags\n(?i)https://example.com", "https://EXAMPLE.com", True),
+        (r"(?# flags)(?i)https://example\.com", "https://EXAMPLE.com", True),
+        ("(?x)# only a comment", "", True),
+        (r"(?x) (?i)https://example\.com", "https://example.com.other", False),
         # A verbose trailing comment must not consume the wrapper's closing group.
         (
             "(?x)moz-extension://aabbcc # trusted extension",

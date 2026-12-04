@@ -68,7 +68,7 @@ def test_api_key_warning_reaches_startup_log(raw_key, monkeypatch, tmp_path):
         assert "secret" not in message
     else:
         assert "API key authentication is DISABLED" in message
-        assert type(raw_key).__name__ in message
+        assert repr(raw_key) not in message
         assert start.call_args.kwargs["api_key"] == ""
 
 

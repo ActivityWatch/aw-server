@@ -69,7 +69,7 @@ def register(app: Flask, user_origins: List[str]) -> None:
 
 # flask-cors 4 treats a configured origin containing any of these as a regex.
 _REGEX_CHARS = "*\\]?$^[()"
-_LEADING_FLAGS = re.compile(r"(?:\(\?[aiLmsux]+\))*")
+_LEADING_FLAGS = re.compile(r"\(\?[aiLmsux]+\)")
 
 
 def anchor_origin_pattern(pattern: str) -> str:
@@ -84,11 +84,25 @@ def anchor_origin_pattern(pattern: str) -> str:
     if pattern == "*" or not any(char in pattern for char in _REGEX_CHARS):
         return pattern
     # Global inline flags such as ``(?i)`` must stay at the start of the regex.
-    match = _LEADING_FLAGS.match(pattern)
-    flags = match.group(0) if match else ""
-    # In verbose mode a trailing # comment must end before our closing group.
-    comment_end = "\n" if "x" in flags else ""
-    return f"{flags}(?:{pattern[len(flags):]}{comment_end})\\Z"
+    end = 0
+    verbose = False
+    while end < len(pattern):
+        match = _LEADING_FLAGS.match(pattern, end)
+        if match:
+            verbose = verbose or "x" in match.group(0)
+            end = match.end()
+        elif verbose and pattern[end] in " \t\n\r\v\f":
+            end += 1
+        elif verbose and pattern[end] == "#":
+            newline = pattern.find("\n", end)
+            end = len(pattern) if newline == -1 else newline + 1
+        elif pattern.startswith("(?#", end) and ")" in pattern[end:]:
+            end = pattern.index(")", end) + 1
+        else:
+            break
+    # Verbose comments must end before our opening and closing groups.
+    comment_end = "\n" if verbose else ""
+    return f"{pattern[:end]}{comment_end}(?:{pattern[end:]}{comment_end})\\Z"
 
 
 def _matches_configured_origin(origin: str, pattern: str) -> bool:

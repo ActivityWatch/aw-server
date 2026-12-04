@@ -20,23 +20,56 @@ def test_non_string_api_key_disables_auth(raw_key):
     assert _coerce_api_key(raw_key) == ""
 
 
-@pytest.mark.parametrize("raw_key", [True, 0, 12345, ["k"]])
-def test_non_string_api_key_logs_a_warning(raw_key, caplog):
-    """Disabling auth on a non-string key must not happen silently."""
-    from aw_server.main import _coerce_api_key
+@pytest.mark.parametrize("raw_key", [True, 0, 12345, ["k"], "", "secret"])
+def test_api_key_warning_reaches_startup_log(raw_key, monkeypatch, tmp_path):
+    """Exercise real settings parsing and install a file handler only at setup."""
+    import importlib
+    import logging
+    from unittest.mock import Mock
 
-    with caplog.at_level("WARNING", logger="aw_server.main"):
-        _coerce_api_key(raw_key)
-    assert any("api_key" in r.getMessage() for r in caplog.records)
+    module = importlib.import_module("aw_server.main")
+    monkeypatch.setattr("sys.argv", ["aw-server"])
+    monkeypatch.setattr(module, "export_profile", lambda profile: None)
+    monkeypatch.setattr(
+        module,
+        "load_config",
+        lambda profile: {
+            "server": {
+                "host": "localhost",
+                "port": 5600,
+                "storage": "test",
+                "cors_origins": "",
+                "custom_static": {},
+                "auth": {"api_key": raw_key},
+            }
+        },
+    )
+    monkeypatch.setattr(module, "config_section", lambda profile: "server")
+    monkeypatch.setattr(module, "get_storage_methods", lambda: {"test": object()})
+    start = Mock()
+    monkeypatch.setattr(module, "_start", start)
+    path = tmp_path / "startup.log"
+    handler = logging.FileHandler(path)
 
+    def setup_logging(*args, **kwargs):
+        module.logger.addHandler(handler)
 
-@pytest.mark.parametrize("raw_key", ["", "secret"])
-def test_string_api_key_does_not_warn(raw_key, caplog):
-    from aw_server.main import _coerce_api_key
+    monkeypatch.setattr(module, "setup_logging", setup_logging)
+    try:
+        module.main()
+    finally:
+        module.logger.removeHandler(handler)
+        handler.close()
 
-    with caplog.at_level("WARNING", logger="aw_server.main"):
-        assert _coerce_api_key(raw_key) == raw_key
-    assert not caplog.records
+    message = path.read_text()
+    if isinstance(raw_key, str):
+        assert "DISABLED" not in message
+        assert start.call_args.kwargs["api_key"] == raw_key
+        assert "secret" not in message
+    else:
+        assert "API key authentication is DISABLED" in message
+        assert type(raw_key).__name__ in message
+        assert start.call_args.kwargs["api_key"] == ""
 
 
 KEY = "test-secret-key"

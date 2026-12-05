@@ -3,7 +3,7 @@ import functools
 import json
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from socket import gethostname
 from contextlib import closing
@@ -395,7 +395,7 @@ class ServerAPI:
         Returns True if successful, otherwise false if a bucket with the given ID already existed.
         """
         if created is None:
-            created = datetime.now()
+            created = datetime.now(timezone.utc)
         if self.db.has_bucket(bucket_id):
             return False
         if hostname == "!local":

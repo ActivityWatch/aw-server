@@ -48,7 +48,9 @@ format:
 bump-version:
 	@# make sure to pull tags in parent repo before running this
 	poetry run python -m aw_server.__about__
-	VERSION=$$(grep -oP '__version__ = "v\K[^"]+' aw_server/__about__.py | head -n1); echo $$VERSION; poetry version $$VERSION
+	@# Bundle edition tags (e.g. v0.14.0b5-research) are not PEP 440: drop the
+	@# edition suffix, which only belongs in the bundle's artifact filenames.
+	VERSION=$$(grep -oP '__version__ = "v\K[^"]+' aw_server/__about__.py | head -n1 | sed -E 's/-[A-Za-z][A-Za-z0-9]*//'); echo $$VERSION; poetry version $$VERSION
 
 clean:
 	rm -rf build dist

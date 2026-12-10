@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from threading import Lock
 
@@ -43,11 +44,33 @@ class Settings:
         return self.set(key, value)
 
     def load(self):
-        if self.config_file.exists():
-            with open(self.config_file) as f:
-                self.data = json.load(f)
-        else:
+        if not self.config_file.exists():
             self.data = {}
+            return
+        try:
+            with open(self.config_file, encoding="utf-8") as f:
+                data = json.load(f)
+        except ValueError as e:
+            # Covers json.JSONDecodeError and UnicodeDecodeError.
+            self._move_aside(f"invalid JSON: {e}")
+            return
+        if not isinstance(data, dict):
+            self._move_aside(f"expected a JSON object, got {type(data).__name__}")
+            return
+        self.data = data
+
+    def _move_aside(self, reason: str):
+        """Keep an unreadable settings file for inspection and start empty."""
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = self.config_file.with_name(
+            f"{self.config_file.name}.corrupt-{timestamp}"
+        )
+        os.replace(self.config_file, backup)
+        logger.error(
+            f"Could not read settings file {self.config_file} ({reason}). "
+            f"Moved it to {backup} and started with empty settings."
+        )
+        self.data = {}
 
     def _warn_if_not_writable(self):
         # Best effort only: a warning at startup, never a startup failure.

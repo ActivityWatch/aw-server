@@ -119,7 +119,7 @@ def test_legacy_nonobject_csv_wide_object_fallback_unchanged():
     assert json.loads(rows[1][3]) == data
 
 
-@pytest.mark.parametrize("value", [-5, -1.5, 0, 7])
+@pytest.mark.parametrize("value", [-5, -1.5, 0, 7, 10**400, -(10**400)])
 def test_numeric_json_is_not_formula_neutralized(value):
     event = Event(
         timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc), data={"n": value}

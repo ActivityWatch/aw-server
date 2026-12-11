@@ -25,7 +25,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from . import logger
 from .api import ImportRollbackError, ServerAPI
 from .csv_export import content_disposition
-from .exceptions import BadRequest, Unauthorized
+from .exceptions import BadRequest
 from .extension_cors import _matches_configured_origin
 
 T = TypeVar("T")
@@ -254,14 +254,11 @@ class BucketResource(Resource):
         return {}, 200
 
     @copy_doc(ServerAPI.delete_bucket)
-    @api.param("force", "Needs to be =1 to delete a bucket it non-testing mode")
+    @api.param(
+        "force",
+        "Ignored. Accepted for compatibility with clients that still send ?force=1",
+    )
     def delete(self, bucket_id):
-        args = request.args
-        if not current_app.api.testing:
-            if "force" not in args or args["force"] != "1":
-                msg = "Deleting buckets is only permitted if aw-server is running in testing mode or if ?force=1"
-                raise Unauthorized("DeleteBucketUnauthorized", msg)
-
         current_app.api.delete_bucket(bucket_id)
         return {}, 200
 

@@ -151,11 +151,24 @@ def _parse_arg(args, name: str, parse: Callable[[str], T]) -> Optional[T]:
         raise BadRequest("InvalidParameter", f"Invalid value for parameter {name}: {e}")
 
 
+def _validate_event_data(value: object) -> None:
+    """Reject numbers that would make the stored event invalid JSON on read."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise BadRequest("InvalidEvent", "Numbers in event data must be finite")
+    if isinstance(value, dict):
+        for item in value.values():
+            _validate_event_data(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_event_data(item)
+
+
 def _parse_event(data) -> Event:
     """Construct an Event from client JSON, raising BadRequest on malformed input."""
     if not isinstance(data, dict):
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
     try:
+        _validate_event_data(data.get("data"))
         return Event(**data)
     except (ValueError, TypeError) as e:
         raise BadRequest("InvalidEvent", f"Invalid event: {e}")

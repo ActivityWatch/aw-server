@@ -717,11 +717,20 @@ class ServerAPI:
     # TODO: Right now the log format on disk has to be JSON, this is hard to read by humans...
     def get_log(self):
         """Get the server log in json format"""
+        log_path = get_log_file_path()
+        if not log_path or not os.path.exists(log_path):
+            return []
         payload = []
-        with open(get_log_file_path()) as log_file:
+        with open(log_path, encoding="utf-8", errors="replace") as log_file:
             for line in log_file.readlines()[::-1]:
-                payload.append(json.loads(line))
-        return payload, 200
+                stripped = line.rstrip("\r\n")
+                if not stripped:
+                    continue
+                try:
+                    payload.append(json.loads(stripped))
+                except json.JSONDecodeError:
+                    payload.append({"message": stripped})
+        return payload
 
     def get_setting(self, key):
         """Get a setting"""

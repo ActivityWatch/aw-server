@@ -62,9 +62,11 @@ def test_bulk_event_write_value_error_returns_bad_request(application, monkeypat
     assert "another bucket" in response.get_json()["message"]
 
 
-@pytest.mark.parametrize("event_id", [18446744073709551616, -(2**63) - 1])
+@pytest.mark.parametrize(
+    "event_id", [18446744073709551616, -(2**63) - 1, 1e19, True, 1.5, "1"]
+)
 @pytest.mark.parametrize("mode", ["single", "batch", "mixed", "heartbeat"])
-def test_out_of_range_event_id_returns_bad_request(application, event_id, mode):
+def test_invalid_event_id_returns_bad_request(application, event_id, mode):
     client = application.test_client()
     event = {
         "id": event_id,

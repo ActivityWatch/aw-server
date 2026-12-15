@@ -160,8 +160,15 @@ def _parse_event(data) -> Event:
     if timestamp is not None and not isinstance(timestamp, str):
         raise BadRequest("InvalidEvent", "Event timestamp must be a string or null")
     event_id = data.get("id")
-    if isinstance(event_id, int) and not -(2**63) <= event_id <= 2**63 - 1:
-        raise BadRequest("InvalidEvent", "Event id is outside the SQLite int64 range")
+    if event_id is not None:
+        # bool subclasses int and floats are silently coerced by Peewee, so
+        # require a real integer before checking the SQLite int64 range.
+        if isinstance(event_id, bool) or not isinstance(event_id, int):
+            raise BadRequest("InvalidEvent", "Event id must be an integer or null")
+        if not -(2**63) <= event_id <= 2**63 - 1:
+            raise BadRequest(
+                "InvalidEvent", "Event id is outside the SQLite int64 range"
+            )
     try:
         return Event(**repair_surrogates(data))
     except (ValueError, TypeError) as e:

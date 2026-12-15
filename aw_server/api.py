@@ -31,6 +31,7 @@ from .exceptions import NotFound
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
 from .settings import Settings
+from .surrogates import SurrogateSafeJSONEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -248,15 +249,17 @@ class ServerAPI:
             for index, (bid, metadata) in enumerate(buckets.items()):
                 if index:
                     yield ","
-                yield json.dumps(bid) + ":"
-                yield json.dumps(metadata)[:-1] + ',"events":['
+                yield json.dumps(bid, cls=SurrogateSafeJSONEncoder) + ":"
+                yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
+                    :-1
+                ] + ',"events":['
                 with closing(self.db[bid].iter_events()) as events:
                     for event_index, event in enumerate(events):
                         if event_index:
                             yield ","
                         payload = event.to_json_dict()
                         payload.pop("id", None)
-                        yield json.dumps(payload)
+                        yield json.dumps(payload, cls=SurrogateSafeJSONEncoder)
                 yield "]}"
             yield "}}"
 

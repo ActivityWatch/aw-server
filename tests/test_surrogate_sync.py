@@ -125,3 +125,41 @@ def test_query_result_is_served_strict(app, flask_client, bucket):
     assert r.status_code == 200, r.data
     (events,) = json.loads(r.data)
     assert [e["data"]["title"] for e in events] == [f"q {REPLACEMENT}"]
+
+
+@pytest.mark.parametrize("path", ["/api/0/export", f"/api/0/buckets/{BUCKET}/export"])
+def test_streamed_export_repairs_legacy_data(app, flask_client, bucket, path):
+    # The export caller bypasses both Flask serializers with a raw Response.
+    ts = datetime(2026, 12, 1, 15, tzinfo=timezone.utc)
+    app.api.db[bucket].insert(
+        [
+            Event(
+                timestamp=ts,
+                duration=1,
+                data={"title": "old \ud835", "nested": ["\udc1c", "😀"]},
+            )
+        ]
+    )
+    r = flask_client.get(path)
+    assert r.status_code == 200, r.data
+    exported = json.loads(r.data)["buckets"][bucket]
+    assert exported["events"][0]["data"] == {
+        "title": f"old {REPLACEMENT}",
+        "nested": [REPLACEMENT, "😀"],
+    }
+    # Export repairs the view, not the stored row.
+    assert app.api.db[bucket].get()[0].data["title"] == "old \ud835"
+
+
+@pytest.mark.parametrize("endpoint", ["events", "heartbeat?pulsetime=1"])
+@pytest.mark.parametrize("keys", ['"\\ud800":1,"�":2', '"�":2,"\\ud800":1'])
+def test_colliding_repaired_keys_are_rejected(flask_client, bucket, endpoint, keys):
+    event = (
+        '{"timestamp":"2026-12-01T16:00:00+00:00","duration":1,'
+        '"data":{"nested":{' + keys + "}}}"
+    )
+    body = f"[{event}]" if endpoint == "events" else event
+    r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/{endpoint}", body)
+    assert r.status_code == 400, r.data
+    assert "collid" in r.get_json()["message"].lower()
+    assert flask_client.get(f"/api/0/buckets/{bucket}/events").get_json() == []

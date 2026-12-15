@@ -1,7 +1,7 @@
 import logging
 import os
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import aw_datastore
 import flask.json.provider
@@ -108,7 +108,7 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
             pass
         return super().default(obj)
 
-    def dumps(self, obj, **kwargs) -> str:
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
         dumped = super().dumps(obj, **kwargs)
         if not may_hold_surrogate(dumped):
             return dumped

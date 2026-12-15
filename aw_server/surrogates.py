@@ -22,11 +22,17 @@ def _repair_str(s: str) -> str:
 
 
 def repair_surrogates(obj: Any) -> Any:
-    """Copy of *obj* with every lone surrogate in strings (and keys) replaced."""
+    """Repair strings and keys, rejecting key collisions rather than losing fields."""
     if isinstance(obj, str):
         return _repair_str(obj)
     if isinstance(obj, dict):
-        return {repair_surrogates(k): repair_surrogates(v) for k, v in obj.items()}
+        repaired = {}
+        for key, value in obj.items():
+            key = repair_surrogates(key)
+            if key in repaired:
+                raise ValueError("Dictionary keys collide after surrogate repair")
+            repaired[key] = repair_surrogates(value)
+        return repaired
     if isinstance(obj, (list, tuple)):
         return [repair_surrogates(v) for v in obj]
     return obj

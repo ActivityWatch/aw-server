@@ -34,7 +34,12 @@ def repair_surrogates(obj: Any) -> Any:
             repaired[key] = repair_surrogates(value)
         return repaired
     if isinstance(obj, (list, tuple)):
-        return [repair_surrogates(v) for v in obj]
+        # Before Python 3.12 a comprehension adds a frame per list level,
+        # halving the nesting depth accepted by the JSON decoder.
+        repaired_list = []
+        for value in obj:
+            repaired_list.append(repair_surrogates(value))
+        return repaired_list
     return obj
 
 

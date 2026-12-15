@@ -163,3 +163,45 @@ def test_colliding_repaired_keys_are_rejected(flask_client, bucket, endpoint, ke
     assert r.status_code == 400, r.data
     assert "collid" in r.get_json()["message"].lower()
     assert flask_client.get(f"/api/0/buckets/{bucket}/events").get_json() == []
+
+
+@pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
+@pytest.mark.parametrize("ids", [("\ud800", "�"), ("�", "\ud800")])
+def test_streamed_export_rejects_colliding_bucket_ids(
+    app, flask_client, isolated_api, monkeypatch, ids
+):
+    # Memory storage can hold these distinct legacy IDs; SQLite cannot encode
+    # the lone surrogate. Exercise the actual streaming HTTP caller.
+    monkeypatch.setattr(app, "api", isolated_api)
+    for bid in ids:
+        isolated_api.create_bucket(bid, "test", "currentwindow", "test")
+    r = flask_client.get("/api/0/export")
+    assert r.status_code == 400, r.data
+    assert "collid" in r.get_json()["message"].lower()
+    assert set(isolated_api.db.buckets()) == set(ids)
+    # Exporting only one of the buckets has no sibling-key collision.
+    exported = json.loads("".join(isolated_api.stream_export(ids[0])))
+    assert list(exported["buckets"]) == [REPLACEMENT]
+
+
+@pytest.mark.parametrize("endpoint", ["events", "heartbeat?pulsetime=1"])
+def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
+    # Raw JSON from the reported path: decoding 600 lists succeeds under the
+    # default recursion limit, including on Python before comprehensions inlined.
+    nested = "[" * 600 + '"ordinary text"' + "]" * 600
+    event = (
+        '{"timestamp":"2026-12-01T17:00:00+00:00","duration":1,'
+        '"data":{"nested":' + nested + "}}"
+    )
+    body = f"[{event}]" if endpoint == "events" else event
+    r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/{endpoint}", body)
+    assert r.status_code == 200, r.data
+    # Inspect the write response: MemoryStorage.get_events uses deepcopy, whose
+    # independent nesting limit would obscure the ingestion regression.
+    result = r.get_json()
+    stored = result[0] if endpoint == "events" else result
+    value = stored["data"]["nested"]
+    for _ in range(600):
+        assert len(value) == 1
+        value = value[0]
+    assert value == "ordinary text"

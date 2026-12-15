@@ -27,11 +27,11 @@ from aw_transform import heartbeat_merge
 
 from .__about__ import __version__
 from .csv_export import events_to_csv
-from .exceptions import NotFound
+from .exceptions import BadRequest, NotFound
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
 from .settings import Settings
-from .surrogates import SurrogateSafeJSONEncoder
+from .surrogates import SurrogateSafeJSONEncoder, repair_surrogates
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +243,14 @@ class ServerAPI:
             buckets = {bucket_id: self.get_bucket_metadata(bucket_id)}
         else:
             buckets = self.db.buckets()
+
+        # Each ID is streamed separately below, so the encoder cannot detect
+        # collisions between siblings. Validate just the keys before starting
+        # the response; keep original IDs for datastore lookups.
+        try:
+            repair_surrogates(dict.fromkeys(buckets))
+        except ValueError as e:
+            raise BadRequest("InvalidExport", str(e)) from e
 
         def generate():
             yield '{"buckets":{'

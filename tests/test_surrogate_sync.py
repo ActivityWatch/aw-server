@@ -1,0 +1,127 @@
+"""Lone UTF-16 surrogates must never reach a client as JSON.
+
+Strict decoders (aw-sync's serde_json) reject an unpaired ``\\ud835`` escape,
+so one bad window title blocked a whole bucket from syncing
+(ActivityWatch/activitywatch#1621). The server replaces lone surrogates with
+U+FFFD on write and when serving events that were stored before this fix.
+"""
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+from aw_core.models import Event
+
+BUCKET = "test-surrogate-sync"
+REPLACEMENT = "�"
+
+
+@pytest.fixture()
+def bucket(flask_client):
+    r = flask_client.post(
+        f"/api/0/buckets/{BUCKET}",
+        json={"client": "test", "type": "currentwindow", "hostname": "test"},
+    )
+    assert r.status_code == 200
+    try:
+        yield BUCKET
+    finally:
+        flask_client.delete(f"/api/0/buckets/{BUCKET}")
+
+
+def _strict_titles(r) -> list:
+    """Titles from a response body, failing on anything a strict decoder rejects."""
+    assert r.status_code == 200, r.data
+    events = json.loads(r.data)
+
+    def walk(v):
+        if isinstance(v, str):
+            v.encode("utf-8")  # raises on a lone surrogate
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                walk(k)
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+
+    walk(events)
+    return [e["data"]["title"] for e in sorted(events, key=lambda e: e["timestamp"])]
+
+
+def _post_raw(flask_client, path, body: str):
+    # Raw text so the escape reaches the server exactly as a watcher sent it.
+    return flask_client.post(path, data=body, content_type="application/json")
+
+
+def test_lone_surrogate_does_not_block_push(flask_client, bucket):
+    body = (
+        '[{"timestamp":"2026-12-01T10:00:00+00:00","duration":60,'
+        '"data":{"app":"a.exe","title":"ok before"}},'
+        '{"timestamp":"2026-12-01T10:01:00+00:00","duration":60,'
+        '"data":{"app":"a.exe","title":"cut \\ud835 here"}},'
+        '{"timestamp":"2026-12-01T10:02:00+00:00","duration":60,'
+        '"data":{"app":"a.exe","title":"ok after"}}]'
+    )
+    assert (
+        _post_raw(flask_client, f"/api/0/buckets/{bucket}/events", body).status_code
+        == 200
+    )
+    titles = _strict_titles(flask_client.get(f"/api/0/buckets/{bucket}/events"))
+    assert titles == ["ok before", f"cut {REPLACEMENT} here", "ok after"]
+
+
+def test_heartbeat_lone_low_surrogate_in_nested_data(flask_client, bucket):
+    body = (
+        '{"timestamp":"2026-12-01T11:00:00+00:00","duration":0,'
+        '"data":{"title":"x \\udc1c y","nested":{"list":["\\udc1c"]}}}'
+    )
+    r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/heartbeat?pulsetime=1", body)
+    assert r.status_code == 200, r.data
+    r = flask_client.get(f"/api/0/buckets/{bucket}/events")
+    assert _strict_titles(r) == [f"x {REPLACEMENT} y"]
+    assert json.loads(r.data)[0]["data"]["nested"]["list"] == [REPLACEMENT]
+
+
+def test_valid_non_bmp_text_is_preserved(flask_client, bucket):
+    body = (
+        '[{"timestamp":"2026-12-01T12:00:00+00:00","duration":1,'
+        '"data":{"title":"\\ud835\\udc1c\\ud835\\udc1e 𝐬𝐬"}}]'
+    )
+    assert (
+        _post_raw(flask_client, f"/api/0/buckets/{bucket}/events", body).status_code
+        == 200
+    )
+    titles = _strict_titles(flask_client.get(f"/api/0/buckets/{bucket}/events"))
+    assert titles == ["𝐜𝐞 𝐬𝐬"]
+
+
+def test_already_stored_lone_surrogate_is_served_strict(app, flask_client, bucket):
+    # Events stored by an older server bypassed write-side repair.
+    ts = datetime(2026, 12, 1, 13, tzinfo=timezone.utc)
+    app.api.db[bucket].insert(
+        [
+            Event(timestamp=ts, duration=1, data={"title": "old \ud835 title"}),
+            Event(timestamp=ts.replace(minute=1), duration=1, data={"title": "ok"}),
+        ]
+    )
+    titles = _strict_titles(flask_client.get(f"/api/0/buckets/{bucket}/events"))
+    assert titles == [f"old {REPLACEMENT} title", "ok"]
+
+
+def test_query_result_is_served_strict(app, flask_client, bucket):
+    # /api/0/query returns through Flask's JSON provider, not flask_restx.
+    ts = datetime(2026, 12, 1, 14, tzinfo=timezone.utc)
+    app.api.db[bucket].insert(
+        [Event(timestamp=ts, duration=1, data={"title": "q \ud835"})]
+    )
+    r = flask_client.post(
+        "/api/0/query/",
+        json={
+            "timeperiods": ["2026-12-01T00:00:00+00:00/2026-12-02T00:00:00+00:00"],
+            "query": [f'RETURN = query_bucket("{bucket}");'],
+        },
+    )
+    assert r.status_code == 200, r.data
+    (events,) = json.loads(r.data)
+    assert [e["data"]["title"] for e in events] == [f"q {REPLACEMENT}"]

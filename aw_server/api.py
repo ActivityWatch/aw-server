@@ -27,10 +27,11 @@ from aw_transform import heartbeat_merge
 
 from .__about__ import __version__
 from .csv_export import events_to_csv
-from .exceptions import NotFound
+from .exceptions import BadRequest, NotFound
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
 from .settings import Settings
+from .surrogates import SurrogateSafeJSONEncoder, repair_surrogates
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,13 @@ def _forget_last_event(f):
     return g
 
 
+def _repairs_to(stored: dict, incoming: dict) -> bool:
+    try:
+        return repair_surrogates(stored) == incoming
+    except ValueError:  # keys collide after repair: not the same data
+        return False
+
+
 class ServerAPI:
     def __init__(
         self,
@@ -243,20 +251,30 @@ class ServerAPI:
         else:
             buckets = self.db.buckets()
 
+        # Each ID is streamed separately below, so the encoder cannot detect
+        # collisions between siblings. Validate just the keys before starting
+        # the response; keep original IDs for datastore lookups.
+        try:
+            repair_surrogates(dict.fromkeys(buckets))
+        except ValueError as e:
+            raise BadRequest("InvalidExport", str(e)) from e
+
         def generate():
             yield '{"buckets":{'
             for index, (bid, metadata) in enumerate(buckets.items()):
                 if index:
                     yield ","
-                yield json.dumps(bid) + ":"
-                yield json.dumps(metadata)[:-1] + ',"events":['
+                yield json.dumps(bid, cls=SurrogateSafeJSONEncoder) + ":"
+                yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
+                    :-1
+                ] + ',"events":['
                 with closing(self.db[bid].iter_events()) as events:
                     for event_index, event in enumerate(events):
                         if event_index:
                             yield ","
                         payload = event.to_json_dict()
                         payload.pop("id", None)
-                        yield json.dumps(payload)
+                        yield json.dumps(payload, cls=SurrogateSafeJSONEncoder)
                 yield "]}"
             yield "}}"
 
@@ -324,6 +342,14 @@ class ServerAPI:
             raise ValueError(
                 "'buckets' must be an object mapping bucket IDs to buckets"
             )
+        # Import bypasses REST's event parser. Repair before any writes so
+        # colliding keys cannot create a bucket that later fails to serialize.
+        try:
+            buckets = repair_surrogates(buckets)
+        except ValueError as e:
+            raise ValueError(
+                f"{e}: rename or remove the colliding keys before importing"
+            ) from e
         # Check every bucket up front, so a rejected import writes nothing.
         # Track seen IDs in a set: an O(n) membership check instead of the
         # O(n^2) list.count() scan, which mattered because this runs while
@@ -611,6 +637,12 @@ class ServerAPI:
             last_event = copy.copy(self.last_event[bucket_id])
 
         if last_event:
+            if last_event.data != heartbeat.data and _repairs_to(
+                last_event.data, heartbeat.data
+            ):
+                # Stored before write-side surrogate repair: merge as the repaired form.
+                last_event = copy.copy(last_event)
+                last_event.data = heartbeat.data
             if last_event.data == heartbeat.data:
                 merged = heartbeat_merge(last_event, heartbeat, pulsetime)
                 if merged is not None:

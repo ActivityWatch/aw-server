@@ -27,6 +27,7 @@ from .api import ImportRollbackError, ServerAPI
 from .csv_export import content_disposition
 from .exceptions import BadRequest, Unauthorized
 from .extension_cors import _matches_configured_origin
+from .surrogates import repair_surrogates
 
 T = TypeVar("T")
 
@@ -169,7 +170,7 @@ def _parse_event(data) -> Event:
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
     try:
         _validate_event_data(data.get("data"))
-        return Event(**data)
+        return Event(**repair_surrogates(data))
     except (ValueError, TypeError) as e:
         raise BadRequest("InvalidEvent", f"Invalid event: {e}")
 

@@ -231,6 +231,67 @@ def test_streamed_export_rejects_colliding_bucket_ids(
     assert list(exported["buckets"]) == [REPLACEMENT]
 
 
+@pytest.mark.parametrize("multipart", [False, True])
+@pytest.mark.parametrize("colliding", [False, True])
+def test_import_repairs_surrogates_before_any_write(
+    app, flask_client, isolated_api, monkeypatch, multipart, colliding
+):
+    import io
+
+    monkeypatch.setattr(app, "api", isolated_api)
+    data = {"t\ud835": 1}
+    if colliding:
+        data[f"t{REPLACEMENT}"] = 2
+
+    def imported_bucket(bid, event_data):
+        return {
+            "id": bid,
+            "type": "currentwindow",
+            "client": "test",
+            "hostname": "test",
+            "created": "2026-12-01T10:00:00+00:00",
+            "events": [
+                {
+                    "timestamp": "2026-12-01T10:00:00+00:00",
+                    "duration": 1,
+                    "data": event_data,
+                }
+            ],
+        }
+
+    # A clean first bucket must not be written before the second is rejected.
+    payload = json.dumps(
+        {
+            "buckets": {
+                "test-import-clean": imported_bucket(
+                    "test-import-clean", {"title": "ok"}
+                ),
+                "test-import-surrogate": imported_bucket("test-import-surrogate", data),
+            }
+        }
+    )
+    if multipart:
+        response = flask_client.post(
+            "/api/0/import",
+            data={"file": (io.BytesIO(payload.encode()), "export.json")},
+            content_type="multipart/form-data",
+        )
+    else:
+        response = _post_raw(flask_client, "/api/0/import", payload)
+    if colliding:
+        assert response.status_code == 400, response.data
+        assert "collid" in response.get_json()["message"].lower()
+        assert isolated_api.db.buckets() == {}
+    else:
+        assert response.status_code == 200, response.data
+        events = flask_client.get("/api/0/buckets/test-import-surrogate/events")
+        assert events.status_code == 200, events.data
+        assert events.get_json()[0]["data"] == {f"t{REPLACEMENT}": 1}
+        assert isolated_api.db["test-import-surrogate"].get()[0].data == {
+            f"t{REPLACEMENT}": 1
+        }
+
+
 @pytest.mark.parametrize("endpoint", ["events", "heartbeat?pulsetime=1"])
 def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
     # Raw JSON from the reported path: decoding 600 lists succeeds under the

@@ -342,6 +342,14 @@ class ServerAPI:
             raise ValueError(
                 "'buckets' must be an object mapping bucket IDs to buckets"
             )
+        # Import bypasses REST's event parser. Repair before any writes so
+        # colliding keys cannot create a bucket that later fails to serialize.
+        try:
+            buckets = repair_surrogates(buckets)
+        except ValueError as e:
+            raise ValueError(
+                f"{e}: rename or remove the colliding keys before importing"
+            ) from e
         # Check every bucket up front, so a rejected import writes nothing.
         # Track seen IDs in a set: an O(n) membership check instead of the
         # O(n^2) list.count() scan, which mattered because this runs while

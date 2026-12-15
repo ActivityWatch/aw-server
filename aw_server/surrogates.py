@@ -28,7 +28,7 @@ def repair_surrogates(obj: Any) -> Any:
     if isinstance(obj, dict):
         repaired = {}
         for key, value in obj.items():
-            key = repair_surrogates(key)
+            key = _repair_str(key) if isinstance(key, str) else key
             if key in repaired:
                 raise ValueError("Dictionary keys collide after surrogate repair")
             repaired[key] = repair_surrogates(value)

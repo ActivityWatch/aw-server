@@ -1,7 +1,7 @@
 import logging
 import os
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import aw_datastore
 import flask.json.provider
@@ -18,6 +18,7 @@ from flask_cors import CORS
 from . import auth, extension_cors, rest
 from .api import DEFAULT_QUERY_MAX_EVENTS, ServerAPI
 from .custom_static import get_custom_static_blueprint
+from .surrogates import SurrogateSafeJSONEncoder, may_hold_surrogate, repair_surrogates
 from .log import FlaskLogHandler
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,8 @@ class AWFlask(Flask):
             static_url_path=static_url_path,
         )
         self.config["HOST"] = host  # needed for host-header check
+        # flask_restx resources serialize with stdlib json, not the provider above
+        self.config["RESTX_JSON"] = {"cls": SurrogateSafeJSONEncoder}
         with self.app_context():
             _config_cors(cors_origins, testing)
             auth.register(self, api_key or None)
@@ -104,6 +107,12 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
         except TypeError:
             pass
         return super().default(obj)
+
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
+        dumped = super().dumps(obj, **kwargs)
+        if not may_hold_surrogate(dumped):
+            return dumped
+        return super().dumps(repair_surrogates(obj), **kwargs)
 
 
 @root.route("/")

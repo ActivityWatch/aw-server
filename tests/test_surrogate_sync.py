@@ -109,6 +109,53 @@ def test_already_stored_lone_surrogate_is_served_strict(app, flask_client, bucke
     assert titles == [f"old {REPLACEMENT} title", "ok"]
 
 
+@pytest.mark.parametrize(
+    "title, merged",
+    [("cut \\ud835", True), ("other \\ud835", False)],
+)
+def test_heartbeat_merges_onto_stored_raw_title(
+    app, flask_client, bucket, title, merged
+):
+    # A watcher keeps sending the same cut title across the upgrade: the
+    # repaired heartbeat must extend the pre-upgrade raw event, not start a new one.
+    ts = datetime(2026, 12, 1, 13, tzinfo=timezone.utc)
+    app.api.db[bucket].insert(
+        Event(timestamp=ts, duration=0, data={"app": "a", "title": "cut \ud835"})
+    )
+    body = (
+        '{"timestamp":"2026-12-01T13:00:05+00:00","duration":0,'
+        f'"data":{{"app":"a","title":"{title}"}}}}'
+    )
+    r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/heartbeat?pulsetime=10", body)
+    assert r.status_code == 200, r.data
+    r = flask_client.get(f"/api/0/buckets/{bucket}/events")
+    titles = _strict_titles(r)
+    if merged:
+        assert titles == [f"cut {REPLACEMENT}"]
+        assert json.loads(r.data)[0]["duration"] == 5
+        # The merge also rewrites the stored row in its repaired form.
+        assert app.api.db[bucket].get(limit=1)[0].data["title"] == f"cut {REPLACEMENT}"
+    else:
+        assert titles == [f"cut {REPLACEMENT}", f"other {REPLACEMENT}"]
+
+
+def test_heartbeat_after_stored_colliding_keys_starts_new_event(
+    app, flask_client, bucket
+):
+    # Keys that collide after repair are not the same data: no merge, no 500.
+    ts = datetime(2026, 12, 1, 13, tzinfo=timezone.utc)
+    app.api.db[bucket].insert(
+        Event(timestamp=ts, duration=0, data={"t\ud835": 1, f"t{REPLACEMENT}": 2})
+    )
+    body = (
+        '{"timestamp":"2026-12-01T13:00:05+00:00","duration":0,'
+        f'"data":{{"t{REPLACEMENT}":2}}}}'
+    )
+    r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/heartbeat?pulsetime=10", body)
+    assert r.status_code == 200, r.data
+    assert app.api.db[bucket].get_eventcount() == 2
+
+
 def test_query_result_is_served_strict(app, flask_client, bucket):
     # /api/0/query returns through Flask's JSON provider, not flask_restx.
     ts = datetime(2026, 12, 1, 14, tzinfo=timezone.utc)

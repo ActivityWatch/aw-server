@@ -158,6 +158,13 @@ def _forget_last_event(f):
     return g
 
 
+def _repairs_to(stored: dict, incoming: dict) -> bool:
+    try:
+        return repair_surrogates(stored) == incoming
+    except ValueError:  # keys collide after repair: not the same data
+        return False
+
+
 class ServerAPI:
     def __init__(
         self,
@@ -622,6 +629,12 @@ class ServerAPI:
             last_event = copy.copy(self.last_event[bucket_id])
 
         if last_event:
+            if last_event.data != heartbeat.data and _repairs_to(
+                last_event.data, heartbeat.data
+            ):
+                # Stored before write-side surrogate repair: merge as the repaired form.
+                last_event = copy.copy(last_event)
+                last_event.data = heartbeat.data
             if last_event.data == heartbeat.data:
                 merged = heartbeat_merge(last_event, heartbeat, pulsetime)
                 if merged is not None:

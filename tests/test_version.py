@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -19,7 +20,7 @@ def _git(cwd, *args, date="2026-12-15T12:00:00Z"):
             "GIT_COMMITTER_EMAIL": "t@example.com",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
-            "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            "PATH": os.environ.get("PATH", ""),
         },
     )
 

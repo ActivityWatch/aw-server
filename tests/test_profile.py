@@ -17,7 +17,8 @@ from aw_server.profile import (
 
 
 class TestResolveProfile:
-    def test_no_flags_gives_default(self):
+    def test_no_flags_gives_default(self, monkeypatch):
+        monkeypatch.delenv("AW_PROFILE", raising=False)
         assert resolve_profile(None, False) == DEFAULT_PROFILE
 
     def test_testing_flag_is_an_alias(self):

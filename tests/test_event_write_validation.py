@@ -62,6 +62,35 @@ def test_bulk_event_write_value_error_returns_bad_request(application, monkeypat
     assert "another bucket" in response.get_json()["message"]
 
 
+@pytest.mark.parametrize("event_id", [18446744073709551616, -(2**63) - 1])
+@pytest.mark.parametrize("mode", ["single", "batch", "mixed", "heartbeat"])
+def test_out_of_range_event_id_returns_bad_request(application, event_id, mode):
+    client = application.test_client()
+    event = {
+        "id": event_id,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "duration": 0,
+        "data": {},
+    }
+    valid = {key: value for key, value in event.items() if key != "id"}
+    url = "/api/0/buckets/test/events"
+    payload = event
+    if mode == "batch":
+        payload = [event]
+    elif mode == "mixed":
+        payload = [valid, event]
+    elif mode == "heartbeat":
+        url = "/api/0/buckets/test/heartbeat?pulsetime=1"
+
+    response = client.post(url, json=payload)
+    assert response.status_code == 400, response.data
+    assert response.is_json
+    assert "event" in response.get_json()["message"].lower()
+    assert application.api.get_eventcount("test") == 0
+    # A rejected request must not poison subsequent writes or retain the lock.
+    assert client.post(url, json=valid).status_code == 200
+
+
 def test_unexpected_storage_failure_is_still_server_error(application, monkeypatch):
     def fail(*args):
         raise RuntimeError("storage unavailable")

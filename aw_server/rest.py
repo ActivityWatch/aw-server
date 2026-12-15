@@ -159,6 +159,9 @@ def _parse_event(data) -> Event:
     timestamp = data.get("timestamp")
     if timestamp is not None and not isinstance(timestamp, str):
         raise BadRequest("InvalidEvent", "Event timestamp must be a string or null")
+    event_id = data.get("id")
+    if isinstance(event_id, int) and not -(2**63) <= event_id <= 2**63 - 1:
+        raise BadRequest("InvalidEvent", "Event id is outside the SQLite int64 range")
     try:
         return Event(**repair_surrogates(data))
     except (ValueError, TypeError) as e:

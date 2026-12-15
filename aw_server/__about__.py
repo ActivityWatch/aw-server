@@ -15,6 +15,11 @@ srcpath = Path(__file__).absolute().parent
 projectpath = srcpath.parent
 bundlepath = projectpath.parent  # the ActivityWatch bundle repo, in some circumstances
 
+# Research Edition tags (e.g. v0.14.4b3-research) can sit on the same bundle
+# commit as the standard tag. Research bundles ship only aw-server-rust, so this
+# server always reports the standard version.
+EXCLUDE_TAGS = ["--exclude", "*-research"]
+
 # This line set by script when run (metaprogramming)
 __version__ = "v0.13.2"
 
@@ -33,7 +38,15 @@ def get_rev():
 def get_tag_exact():
     rev = get_rev()
     p = subprocess.run(
-        ["git", "describe", "--tags", "--abbrev=0", "--exact-match", rev],
+        [
+            "git",
+            "describe",
+            "--tags",
+            "--abbrev=0",
+            "--exact-match",
+            *EXCLUDE_TAGS,
+            rev,
+        ],
         capture_output=True,
         encoding="utf8",
         cwd=workdir,
@@ -53,7 +66,9 @@ def get_tag_exact():
 def get_tag_latest():
     try:
         tag = subprocess.check_output(
-            ["git", "describe", "--abbrev=0", "--tags"], encoding="utf8", cwd=workdir
+            ["git", "describe", "--abbrev=0", "--tags", *EXCLUDE_TAGS],
+            encoding="utf8",
+            cwd=workdir,
         ).strip()
         if not tag:
             return

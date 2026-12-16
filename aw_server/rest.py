@@ -601,6 +601,18 @@ class LogResource(Resource):
 # SETTINGS
 
 
+def _settings_save_failure(e: OSError):
+    """The 500 body for a settings write that could not reach disk."""
+    path = str(current_app.api.settings.config_file)
+    reason = e.strerror or str(e)
+    logger.error(f"Unable to save settings to {path}: {reason} (errno {e.errno})")
+    return {
+        "message": f"Unable to save settings to {path}: {reason}",
+        "path": path,
+        "errno": e.errno,
+    }, 500
+
+
 @api.route("/0/settings", defaults={"key": ""})
 @api.route("/0/settings/<string:key>")
 class SettingsResource(Resource):
@@ -615,14 +627,30 @@ class SettingsResource(Resource):
             data = current_app.api.set_setting(key, request.get_json())
         except OSError as e:
             # Only I/O failures get this response; validation errors still propagate.
-            path = str(current_app.api.settings.config_file)
-            reason = e.strerror or str(e)
-            logger.error(
-                f"Unable to save settings to {path}: {reason} (errno {e.errno})"
-            )
-            return {
-                "message": f"Unable to save settings to {path}: {reason}",
-                "path": path,
-                "errno": e.errno,
-            }, 500
+            return _settings_save_failure(e)
         return data
+
+
+@api.route("/0/settings/categories/apply")
+class CategorySettingsResource(Resource):
+    """Apply the category tree as one revision.
+
+    A separate route from ``/0/settings/<key>`` so ``categories`` is not stored
+    as a single setting, and so the triple is validated as a unit. Both
+    backends expose the same contract: POST a JSON object with any of
+    ``classes``, ``category_sets``, ``active_set_ids``; ``null`` deletes a key;
+    the whole object lands in one write or not at all.
+    """
+
+    def post(self):
+        updates = request.get_json(silent=True)
+        if not isinstance(updates, dict):
+            raise BadRequest(
+                "InvalidBody", "Expected a JSON object of category settings"
+            )
+        try:
+            return current_app.api.set_category_settings(updates)
+        except ValueError as e:
+            raise BadRequest("InvalidBody", str(e)) from None
+        except OSError as e:
+            return _settings_save_failure(e)

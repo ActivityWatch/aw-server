@@ -35,6 +35,11 @@ from .surrogates import SurrogateSafeJSONEncoder, repair_surrogates
 
 logger = logging.getLogger(__name__)
 
+#: Settings that together describe the category tree. They are applied as one
+#: revision so a partial write cannot leave ``classes`` disagreeing with its
+#: sets (see the aw-sync V2 conflict-resolution contract).
+CATEGORY_SETTING_KEYS = ("classes", "category_sets", "active_set_ids")
+
 
 class ImportRollbackError(RuntimeError):
     """An import failed and rollback could not remove every created bucket.
@@ -763,3 +768,24 @@ class ServerAPI:
         """Set a setting"""
         self.settings[key] = value
         return value
+
+    def set_category_settings(self, updates):
+        """Apply the category triple as one atomic local revision.
+
+        ``classes``, ``category_sets`` and ``active_set_ids`` describe one tree;
+        writing them as three independent settings can leave a partial state
+        when one write fails. The triple is validated here and persisted in a
+        single write by ``Settings.set_many``.
+        """
+        unknown = set(updates) - set(CATEGORY_SETTING_KEYS)
+        if unknown:
+            raise ValueError(
+                "unsupported category setting(s): " + ", ".join(sorted(unknown))
+            )
+        if not updates:
+            raise ValueError("no category settings to apply")
+        for key, value in updates.items():
+            if value is not None and not isinstance(value, list):
+                raise ValueError(f"'{key}' must be a list or null")
+        self.settings.set_many(updates)
+        return {key: self.settings.get(key) for key in CATEGORY_SETTING_KEYS}

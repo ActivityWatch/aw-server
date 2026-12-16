@@ -642,7 +642,7 @@ class CategorySettingsResource(Resource):
     the whole object lands in one write or not at all.
     """
 
-    def post(self):
+    def post(self) -> dict:
         updates = request.get_json(silent=True)
         if not isinstance(updates, dict):
             raise BadRequest(

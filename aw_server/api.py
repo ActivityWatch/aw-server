@@ -769,13 +769,17 @@ class ServerAPI:
         self.settings[key] = value
         return value
 
-    def set_category_settings(self, updates):
+    def set_category_settings(self, updates) -> dict:
         """Apply the category triple as one atomic local revision.
 
         ``classes``, ``category_sets`` and ``active_set_ids`` describe one tree;
         writing them as three independent settings can leave a partial state
         when one write fails. The triple is validated here and persisted in a
         single write by ``Settings.set_many``.
+
+        The response is built from the snapshot ``set_many`` committed, not from
+        a later read: a concurrent apply landing between the write and the read
+        would otherwise make this request report another client's tree.
         """
         unknown = set(updates) - set(CATEGORY_SETTING_KEYS)
         if unknown:
@@ -787,5 +791,5 @@ class ServerAPI:
         for key, value in updates.items():
             if value is not None and not isinstance(value, list):
                 raise ValueError(f"'{key}' must be a list or null")
-        self.settings.set_many(updates)
-        return {key: self.settings.get(key) for key in CATEGORY_SETTING_KEYS}
+        committed = self.settings.set_many(updates)
+        return {key: committed.get(key) for key in CATEGORY_SETTING_KEYS}

@@ -494,6 +494,57 @@ def test_category_apply_rejects_non_object_body(config_dir):
     assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}
 
 
+def test_category_apply_survives_a_write_that_fails_after_the_first(
+    config_dir, monkeypatch
+):
+    """A per-key implementation fails here; one write cannot.
+
+    The stub lets the first `os.replace` through and fails any later one. With a
+    single write for the whole triple the request succeeds; if the route
+    regresses to one write per key, the second key's write raises and the
+    request turns into a 500 with the first key already committed.
+    """
+    path = _write_initial(config_dir, {"locale": "en"})
+    _, client = _settings_app()
+
+    real_replace = os.replace
+    calls = []
+
+    def second_write_fails(src, dst, *args, **kwargs):
+        calls.append(dst)
+        if len(calls) > 1:
+            raise OSError(errno.ENOSPC, "No space left on device", dst)
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.replace", second_write_fails)
+
+    response = _post_categories(client, _CATEGORY_TRIPLE)
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "locale": "en",
+        **_CATEGORY_TRIPLE,
+    }
+
+
+def test_category_apply_reports_the_snapshot_it_committed(config_dir, monkeypatch):
+    """A concurrent apply must not leak into this request's response."""
+    _write_initial(config_dir, {"locale": "en"})
+    _, client = _settings_app()
+
+    # Stand-in for a later request's committed state being visible on the way out.
+    monkeypatch.setattr(
+        "aw_server.settings.Settings.get",
+        lambda self, key, default=None: "another-client-tree",
+    )
+
+    response = _post_categories(client, _CATEGORY_TRIPLE)
+
+    assert response.status_code == 200
+    assert response.get_json() == _CATEGORY_TRIPLE
+
+
 def test_category_apply_failed_write_leaves_no_partial_state(config_dir, monkeypatch):
     old = {
         "classes": [{"name": ["Old"]}],

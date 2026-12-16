@@ -718,7 +718,7 @@ class ServerAPI:
     def get_log(self):
         """Get the server log in json format"""
         log_path = get_log_file_path()
-        if not log_path or not os.path.exists(log_path):
+        if not log_path or not Path(log_path).exists():
             return []
         payload = []
         with open(log_path, encoding="utf-8", errors="replace") as log_file:

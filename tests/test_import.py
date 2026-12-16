@@ -121,8 +121,16 @@ def test_import_reads_every_file_in_a_field(flask_client, cleanup):
     import json
 
     cleanup.extend(["test-import-multi-1", "test-import-multi-2"])
-    f1 = io.BytesIO(json.dumps({"buckets": {"test-import-multi-1": _bucket("test-import-multi-1")}}).encode())
-    f2 = io.BytesIO(json.dumps({"buckets": {"test-import-multi-2": _bucket("test-import-multi-2")}}).encode())
+    f1 = io.BytesIO(
+        json.dumps(
+            {"buckets": {"test-import-multi-1": _bucket("test-import-multi-1")}}
+        ).encode()
+    )
+    f2 = io.BytesIO(
+        json.dumps(
+            {"buckets": {"test-import-multi-2": _bucket("test-import-multi-2")}}
+        ).encode()
+    )
     r = flask_client.post(
         "/api/0/import",
         content_type="multipart/form-data",

@@ -271,6 +271,10 @@ class ServerAPI:
                     events = self.db[bid].iter_events()
                     event = next(events, None)
                 except KeyError:
+                    if bucket_id is not None:
+                        # The one requested bucket is gone. Nothing has been
+                        # sent yet, so fail instead of returning an empty export.
+                        raise
                     logger.warning(f"Bucket '{bid}' was deleted during export")
                     continue
                 with closing(events):

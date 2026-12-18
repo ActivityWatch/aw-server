@@ -205,3 +205,15 @@ def test_stream_export_skips_bucket_deleted_after_lookup(isolated_api, monkeypat
     exported = json.loads("".join(api.stream_export()))["buckets"]
 
     assert set(exported) == {"b"}
+
+
+def test_single_bucket_stream_export_fails_if_bucket_is_deleted(isolated_api):
+    """An empty export would look like a successful backup."""
+    api = isolated_api
+    api.create_bucket("a", "test", "test", "test")
+
+    stream = api.stream_export("a")
+    api.delete_bucket("a")
+
+    with pytest.raises(KeyError):
+        next(stream)

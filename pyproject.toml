@@ -13,7 +13,7 @@ aw-server = "aw_server:main"
 python = "^3.8"
 aw-core = { git = "https://github.com/ActivityWatch/aw-core.git", rev = "4496e2eec94af4ccf04b13be38d76d8eaaa49725" }
 aw-client = "^0.5.8"
-flask = "^2.2"
+flask = ">=2.2,<4.0"
 flask-restx = "^1.0.3"
 flask-cors = "*"
 importlib-metadata = {version = "*", python = "<3.10"}

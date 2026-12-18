@@ -326,6 +326,18 @@ def test_create_bucket_keeps_created_and_data(flask_client):
         flask_client.delete(f"/api/0/buckets/{bucket_id}")
 
 
+def test_create_bucket_uses_utc_for_created_timestamp(isolated_api, monkeypatch):
+    api = isolated_api
+    create_bucket = Mock(wraps=api.db.create_bucket)
+    monkeypatch.setattr(api.db, "create_bucket", create_bucket)
+
+    assert api.create_bucket("test-utc", "test", "test", "test")
+
+    created = create_bucket.call_args.kwargs["created"]
+    assert created.tzinfo is not None
+    assert created.utcoffset() == timedelta(0)
+
+
 @pytest.mark.parametrize("n_inserted", [1, 2])
 def test_heartbeat_after_insert_does_not_merge_into_stale_event(
     flask_client, bucket, n_inserted

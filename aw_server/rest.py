@@ -555,7 +555,7 @@ class ImportAllResource(Resource):
                 # upload multiple files at the same time
                 # Import every file as one batch, so a failure rolls back all of them.
                 buckets = {}
-                for filename, f in request.files.items():
+                for filename, f in request.files.items(multi=True):
                     file_buckets = json.loads(f.stream.read())["buckets"]
                     if not isinstance(file_buckets, dict):
                         raise ValueError(

@@ -116,6 +116,32 @@ def test_import_malformed_json(flask_client):
     assert r.status_code == 400
 
 
+def test_import_reads_every_file_in_a_field(flask_client, cleanup):
+    import io
+    import json
+
+    cleanup.extend(["test-import-multi-1", "test-import-multi-2"])
+    f1 = io.BytesIO(
+        json.dumps(
+            {"buckets": {"test-import-multi-1": _bucket("test-import-multi-1")}}
+        ).encode()
+    )
+    f2 = io.BytesIO(
+        json.dumps(
+            {"buckets": {"test-import-multi-2": _bucket("test-import-multi-2")}}
+        ).encode()
+    )
+    r = flask_client.post(
+        "/api/0/import",
+        content_type="multipart/form-data",
+        data={"files": [(f1, "a.json"), (f2, "b.json")]},
+    )
+    assert r.status_code == 200
+    buckets = _buckets(flask_client)
+    assert "test-import-multi-1" in buckets
+    assert "test-import-multi-2" in buckets
+
+
 def test_import_duplicate_ids_within_export(flask_client, cleanup):
     cleanup.append("test-import-twice")
     r = flask_client.post(

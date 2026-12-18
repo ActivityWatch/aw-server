@@ -261,20 +261,34 @@ class ServerAPI:
 
         def generate():
             yield '{"buckets":{'
-            for index, (bid, metadata) in enumerate(buckets.items()):
-                if index:
-                    yield ","
-                yield json.dumps(bid, cls=SurrogateSafeJSONEncoder) + ":"
-                yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
-                    :-1
-                ] + ',"events":['
-                with closing(self.db[bid].iter_events()) as events:
-                    for event_index, event in enumerate(events):
-                        if event_index:
-                            yield ","
+            separator = ""
+            for bid, metadata in buckets.items():
+                # Buckets can be deleted while earlier ones are streaming. Read
+                # the first event before writing anything, since iter_events is
+                # lazy, and skip the bucket if it is gone. One deleted after
+                # this point keeps the events already read.
+                try:
+                    events = self.db[bid].iter_events()
+                    event = next(events, None)
+                except KeyError:
+                    if bucket_id is not None:
+                        # The one requested bucket is gone. Nothing has been
+                        # sent yet, so fail instead of returning an empty export.
+                        raise
+                    logger.warning(f"Bucket '{bid}' was deleted during export")
+                    continue
+                with closing(events):
+                    yield separator + json.dumps(bid, cls=SurrogateSafeJSONEncoder)
+                    yield ":" + json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[:-1]
+                    yield ',"events":['
+                    separator = ","
+                    while event is not None:
                         payload = event.to_json_dict()
                         payload.pop("id", None)
                         yield json.dumps(payload, cls=SurrogateSafeJSONEncoder)
+                        event = next(events, None)
+                        if event is not None:
+                            yield ","
                 yield "]}"
             yield "}}"
 

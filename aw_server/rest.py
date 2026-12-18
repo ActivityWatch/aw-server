@@ -244,13 +244,15 @@ class BucketResource(Resource):
     @api.expect(update_bucket)
     @copy_doc(ServerAPI.update_bucket)
     def put(self, bucket_id):
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {"message": "Request body must be a JSON object"}, 400
         current_app.api.update_bucket(
             bucket_id,
-            event_type=data["type"],
-            client=data["client"],
-            hostname=data["hostname"],
-            data=data["data"],
+            event_type=data.get("type"),
+            client=data.get("client"),
+            hostname=data.get("hostname"),
+            data=data.get("data"),
         )
         return {}, 200
 

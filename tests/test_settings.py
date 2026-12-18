@@ -380,3 +380,22 @@ def test_save_preserves_settings_symlink(config_dir):
     assert path.is_symlink()
     assert json.loads(target.read_text()) == {"locale": "sv"}
     assert sorted(p.name for p in target_dir.iterdir()) == ["settings.json"]
+
+
+@pytest.mark.parametrize("contents", ["", '{"locale": "en"', "null", "[1, 2]"])
+def test_unreadable_settings_file_is_moved_aside(config_dir, contents, caplog):
+    path = _settings_path(config_dir)
+    path.write_text(contents, encoding="utf-8")
+
+    with caplog.at_level(logging.ERROR):
+        settings = Settings(testing=True)
+
+    assert settings.get("") == {}
+    assert not path.exists()
+    backups = list(config_dir.glob(SETTINGS_FILE + ".corrupt-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == contents
+    assert "Could not read settings file" in caplog.text
+
+    settings.set("locale", "en")
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}

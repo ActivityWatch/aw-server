@@ -39,6 +39,9 @@ def _neutralize_formula(s: str) -> str:
 
 
 def _csv_escape(s: str) -> str:
+    # Replace lone UTF-16 surrogates so streaming UTF-8 encoding never aborts mid-CSV.
+    if not s.isascii():
+        s = s.encode("utf-8", errors="replace").decode("utf-8")
     s = _neutralize_formula(s)
     if any(c in s for c in ',"\n\r'):
         return '"' + s.replace('"', '""') + '"'

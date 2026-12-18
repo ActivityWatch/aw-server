@@ -2,6 +2,8 @@ import copy
 import functools
 import json
 import logging
+import os
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,15 +48,33 @@ class ImportRollbackError(RuntimeError):
 
 
 def get_device_id() -> str:
+    """Return the stable server device id, creating it once if missing.
+
+    Concurrent first callers used to each write their own UUID (or read the
+    file while it was still empty) because existence-check then write is not
+    atomic. Write to a sibling temp file and publish with os.link so only one
+    id can appear; losers read the winner.
+    """
     path = Path(get_data_dir("aw-server")) / "device_id"
     if path.exists():
         with open(path) as f:
             return f.read()
-    else:
-        uuid = str(uuid4())
-        with open(path, "w") as f:
+    uuid = str(uuid4())
+    fd, tmp = tempfile.mkstemp(prefix=".device_id.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
             f.write(uuid)
-        return uuid
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    with open(path) as f:
+        return f.read()
 
 
 def check_bucket_exists(f):

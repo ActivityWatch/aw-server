@@ -60,6 +60,30 @@ class Settings:
         with self._lock:
             self._write(self.data)
 
+    def set_many(self, updates) -> dict:
+        """Apply several settings as one atomic revision.
+
+        The category tree is stored as three settings (``classes``,
+        ``category_sets``, ``active_set_ids``). A client that POSTs them one at
+        a time can leave the tree disagreeing when a write fails in between, so
+        they must land together: the merged snapshot is persisted with a single
+        ``os.replace``, and either every key is written or none is.
+
+        Returns the snapshot that was committed, read under the same lock, so a
+        caller can report exactly what its own write stored even if another
+        request lands immediately afterwards.
+        """
+        with self._lock:
+            data = dict(self.data)
+            for key, value in updates.items():
+                if value is None:
+                    data.pop(key, None)
+                else:
+                    data[key] = value
+            self._write(data)
+            self.data = data
+            return data
+
     def _write(self, data):
         """Replace the settings file with `data` atomically.
 

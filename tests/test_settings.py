@@ -380,3 +380,190 @@ def test_save_preserves_settings_symlink(config_dir):
     assert path.is_symlink()
     assert json.loads(target.read_text()) == {"locale": "sv"}
     assert sorted(p.name for p in target_dir.iterdir()) == ["settings.json"]
+
+
+# --- atomic category apply -------------------------------------------------
+#
+# `classes`, `category_sets` and `active_set_ids` describe one tree, so they are
+# written as a single revision: either every key in the request lands or none
+# does. These tests pin that contract (shared with aw-server-rust).
+
+_CATEGORY_TRIPLE = {
+    "classes": [{"name": ["Work"], "rule": {"type": "regex", "regex": "code"}}],
+    "category_sets": [{"id": 0, "name": "Default", "classes": []}],
+    "active_set_ids": [0],
+}
+
+
+def _post_categories(client, payload):
+    return client.post(
+        "/api/0/settings/categories/apply",
+        json=payload,
+        headers={"Host": "localhost"},
+    )
+
+
+def test_category_apply_writes_the_triple_in_one_revision(config_dir, monkeypatch):
+    path = _write_initial(config_dir, {"locale": "en", "classes": [{"name": ["Old"]}]})
+    application, client = _settings_app()
+
+    replace_calls = []
+    real_replace = os.replace
+
+    def counting_replace(src, dst, *args, **kwargs):
+        replace_calls.append((src, dst))
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.replace", counting_replace)
+
+    response = _post_categories(client, _CATEGORY_TRIPLE)
+
+    assert response.status_code == 200
+    assert response.get_json() == _CATEGORY_TRIPLE
+    # One write for the whole triple, not one per key.
+    assert len(replace_calls) == 1
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["locale"] == "en"
+    for key, value in _CATEGORY_TRIPLE.items():
+        assert stored[key] == value
+        assert application.api.get_setting(key) == value
+
+
+def test_category_apply_partial_payload_keeps_other_keys(config_dir):
+    path = _write_initial(
+        config_dir, {"classes": [{"name": ["Old"]}], "category_sets": [{"id": 9}]}
+    )
+    application, client = _settings_app()
+
+    response = _post_categories(client, {"classes": [{"name": ["New"]}]})
+
+    assert response.status_code == 200
+    # The response always reports the full triple.
+    assert response.get_json() == {
+        "classes": [{"name": ["New"]}],
+        "category_sets": [{"id": 9}],
+        "active_set_ids": None,
+    }
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored == {"classes": [{"name": ["New"]}], "category_sets": [{"id": 9}]}
+    assert application.api.get_setting("classes") == [{"name": ["New"]}]
+
+
+def test_category_apply_null_deletes_a_key(config_dir):
+    path = _write_initial(config_dir, dict(_CATEGORY_TRIPLE))
+    _, client = _settings_app()
+
+    response = _post_categories(client, {"active_set_ids": None})
+
+    assert response.status_code == 200
+    assert "active_set_ids" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_category_apply_rejects_unknown_keys_and_writes_nothing(config_dir):
+    path = _write_initial(config_dir, {"locale": "en"})
+    application, client = _settings_app()
+
+    response = _post_categories(
+        client, {"classes": [], "privacy_filters": [{"type": "regex", "regex": "x"}]}
+    )
+
+    assert response.status_code == 400
+    assert "privacy_filters" in response.get_json()["message"]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}
+    assert application.api.get_setting("classes") is None
+
+
+def test_category_apply_rejects_non_list_values(config_dir):
+    path = _write_initial(config_dir, {"locale": "en"})
+    _, client = _settings_app()
+
+    response = _post_categories(client, {"classes": {"name": ["Work"]}})
+
+    assert response.status_code == 400
+    assert "classes" in response.get_json()["message"]
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}
+
+
+def test_category_apply_rejects_non_object_body(config_dir):
+    path = _write_initial(config_dir, {"locale": "en"})
+    _, client = _settings_app()
+
+    response = _post_categories(client, [_CATEGORY_TRIPLE])
+
+    assert response.status_code == 400
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}
+
+
+def test_category_apply_survives_a_write_that_fails_after_the_first(
+    config_dir, monkeypatch
+):
+    """A per-key implementation fails here; one write cannot.
+
+    The stub lets the first `os.replace` through and fails any later one. With a
+    single write for the whole triple the request succeeds; if the route
+    regresses to one write per key, the second key's write raises and the
+    request turns into a 500 with the first key already committed.
+    """
+    path = _write_initial(config_dir, {"locale": "en"})
+    _, client = _settings_app()
+
+    real_replace = os.replace
+    calls = []
+
+    def second_write_fails(src, dst, *args, **kwargs):
+        calls.append(dst)
+        if len(calls) > 1:
+            raise OSError(errno.ENOSPC, "No space left on device", dst)
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("os.replace", second_write_fails)
+
+    response = _post_categories(client, _CATEGORY_TRIPLE)
+
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "locale": "en",
+        **_CATEGORY_TRIPLE,
+    }
+
+
+def test_category_apply_reports_the_snapshot_it_committed(config_dir, monkeypatch):
+    """A concurrent apply must not leak into this request's response."""
+    _write_initial(config_dir, {"locale": "en"})
+    _, client = _settings_app()
+
+    # Stand-in for a later request's committed state being visible on the way out.
+    monkeypatch.setattr(
+        "aw_server.settings.Settings.get",
+        lambda self, key, default=None: "another-client-tree",
+    )
+
+    response = _post_categories(client, _CATEGORY_TRIPLE)
+
+    assert response.status_code == 200
+    assert response.get_json() == _CATEGORY_TRIPLE
+
+
+def test_category_apply_failed_write_leaves_no_partial_state(config_dir, monkeypatch):
+    old = {
+        "classes": [{"name": ["Old"]}],
+        "category_sets": [{"id": 0}],
+        "active_set_ids": [0],
+    }
+    path = _write_initial(config_dir, dict(old))
+    application, client = _settings_app()
+
+    def no_space(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device", dst)
+
+    monkeypatch.setattr("os.replace", no_space)
+
+    response = _post_categories(client, _CATEGORY_TRIPLE)
+
+    assert response.status_code == 500
+    assert "No space left on device" in response.get_json()["message"]
+    # Nothing half-applied: the file and the in-memory snapshot both keep `old`.
+    assert json.loads(path.read_text(encoding="utf-8")) == old
+    for key, value in old.items():
+        assert application.api.get_setting(key) == value

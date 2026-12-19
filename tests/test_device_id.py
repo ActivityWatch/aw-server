@@ -138,10 +138,35 @@ def test_get_device_id_keeps_non_uuid_file(tmp_path, monkeypatch):
         assert (tmp_path / "device_id").read_text() == existing
 
 
+def test_get_device_id_falls_back_on_windows_einval(tmp_path, monkeypatch):
+    # CreateHardLinkW fails with ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED
+    # on FAT32/exFAT and SMB volumes; CPython maps both to EINVAL. Without the
+    # fallback, /api/0/info and create_bucket("!local") would raise there.
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+
+    def unsupported_link(src, dst):
+        raise OSError(errno.EINVAL, "hard links unsupported")
+
+    monkeypatch.setattr("aw_server.api._link", unsupported_link)
+    device_id = get_device_id()
+    UUID(device_id)
+    assert (tmp_path / "device_id").read_text() == device_id
+    assert get_device_id() == device_id
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".device_id.")]
+    assert leftovers == []
+
+
 def test_link_unsupported_errnos_cover_macos_enotsup():
     from aw_server import api
 
     assert errno.ENOTSUP in api._LINK_UNSUPPORTED_ERRNOS
+
+
+def test_link_unsupported_errnos_cover_windows_einval():
+    from aw_server import api
+
+    # ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED both map to EINVAL.
+    assert errno.EINVAL in api._LINK_UNSUPPORTED_ERRNOS
 
 
 def test_get_device_id_repair_is_stable_across_concurrent_callers(

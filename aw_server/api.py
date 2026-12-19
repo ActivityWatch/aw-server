@@ -55,12 +55,17 @@ _link = os.link
 # Filesystems that cannot create hard links. EOPNOTSUPP and ENOTSUP are the
 # same value on Linux but differ on macOS (102 vs 45), where link(2) documents
 # ENOTSUP for msdos/exFAT volumes.
+#
+# EINVAL covers Windows: os.link calls CreateHardLinkW, which fails with
+# ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED on FAT32/exFAT, SMB shares and
+# redirected profile folders, and CPython maps both to EINVAL.
 _LINK_UNSUPPORTED_ERRNOS = tuple(
     {
         errno.EOPNOTSUPP,
         getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
         errno.EPERM,
         errno.ENOSYS,
+        errno.EINVAL,
     }
 )
 

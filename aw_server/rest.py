@@ -477,7 +477,7 @@ class QueryResource(Resource):
             )
             return jsonify(result)
         except QueryAbandoned as e:
-            logger.info(f"Query '{name}' stopped, the client disconnected: {e}")
+            logger.info(f"Query {name!r} stopped, the client disconnected: {e}")
             return {"message": "Client disconnected"}, 499  # nobody reads this
         except QueryException as qe:
             traceback.print_exc()

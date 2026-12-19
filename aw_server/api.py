@@ -100,7 +100,7 @@ class _EventBudget:
 
     The check counts matching rows before fetching them, so an oversized
     query fails fast with a QueryException (HTTP 400) instead of first
-    materializing millions of events.
+    materializing millions of events. 0 disables the limit.
 
     ``check_abandoned`` is called before each fetch, and raises to stop the
     query when nobody is waiting for the result anymore.
@@ -110,7 +110,7 @@ class _EventBudget:
         self, db, max_events: int, period, check_abandoned: Callable[[], None]
     ) -> None:
         self._db = db
-        self._max_events = max_events
+        self.max_events = max_events
         self._period = period
         self.check_abandoned = check_abandoned
         self._loaded = 0
@@ -122,13 +122,13 @@ class _EventBudget:
         return _BudgetedBucket(self, self._db[bucket_id], bucket_id)
 
     def charge(self, bucket_id: str, count: int) -> None:
-        if self._loaded + count > self._max_events:
+        if self._loaded + count > self.max_events:
             start, end = self._period
             raise QueryException(
                 f"Query would load {self._loaded + count} events (bucket "
                 f"'{bucket_id}' alone has {count} in {start.isoformat()}/"
                 f"{end.isoformat()}), more than the server limit of "
-                f"{self._max_events} per timeperiod. Split the query into "
+                f"{self.max_events} per timeperiod. Split the query into "
                 "shorter timeperiods, or raise query_max_events in the "
                 "aw-server config."
             )
@@ -146,10 +146,11 @@ class _BudgetedBucket:
 
     def get(self, limit: int = -1, starttime=None, endtime=None):
         self._budget.check_abandoned()
-        count = self._bucket.get_eventcount(starttime=starttime, endtime=endtime)
-        if 0 <= limit < count:
-            count = limit
-        self._budget.charge(self._bucket_id, count)
+        if self._budget.max_events > 0:
+            count = self._bucket.get_eventcount(starttime=starttime, endtime=endtime)
+            if 0 <= limit < count:
+                count = limit
+            self._budget.charge(self._bucket_id, count)
         return self._bucket.get(limit=limit, starttime=starttime, endtime=endtime)
 
 
@@ -754,10 +755,8 @@ class ServerAPI:
             except iso8601.ParseError as e:
                 raise QueryException(f"Invalid timeperiod '{timeperiod}': {e}")
             period = (starttime, endtime)
-            db: Any = (
-                _EventBudget(self.db, self.query_max_events, period, check_abandoned)
-                if self.query_max_events > 0
-                else self.db
+            db: Any = _EventBudget(
+                self.db, self.query_max_events, period, check_abandoned
             )
             if qc is None or not qc.cacheable(period):
                 result.append(query2.query(name, query, starttime, endtime, db))

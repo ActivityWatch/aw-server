@@ -58,7 +58,9 @@ def test_stops_between_timeperiods(api, fetched):
     assert len(fetched) == 1
 
 
-def test_stops_between_bucket_fetches_of_one_timeperiod(api, fetched):
+@pytest.mark.parametrize("max_events", [0, 1000])
+def test_stops_between_bucket_fetches_of_one_timeperiod(api, fetched, max_events):
+    api.query_max_events = max_events
     q = 'a = query_bucket("a"); b = query_bucket("b"); RETURN = [a, b];'
     with pytest.raises(QueryAbandoned, match="0 of 1 timeperiods done"):
         api.query2("t", q, DAYS[:1], is_abandoned=lambda: len(fetched) >= 1)

@@ -61,13 +61,18 @@ def _read_device_id(path: Path) -> Optional[str]:
     Retry until the content parses as a UUID; the fallback is only used for
     ids this module creates, so a complete value is always a UUID. Returns
     None if no complete UUID appears within the retry window.
+
+    Whitespace around the value is tolerated (a hand-edited file written with
+    ``echo`` has a trailing newline) and the file is returned unchanged, as
+    before this change. Replacing such a file would silently change the
+    server's device identity.
     """
     value = ""
     for _ in range(100):
         with open(path) as f:
             value = f.read()
         try:
-            UUID(value)
+            UUID(value.strip())
         except ValueError:
             time.sleep(0.001)
         else:

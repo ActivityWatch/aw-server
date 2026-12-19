@@ -93,6 +93,18 @@ def test_get_device_id_returns_existing_file(tmp_path, monkeypatch):
     assert get_device_id() == existing
 
 
+def test_get_device_id_keeps_file_with_trailing_newline(tmp_path, monkeypatch):
+    # A hand-edited id written with `echo <uuid> > device_id` has a trailing
+    # newline. It is a valid id and must be returned unchanged; replacing it
+    # would silently change the server's device identity.
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    existing = str(uuid4()) + "\n"
+    (tmp_path / "device_id").write_text(existing)
+    assert get_device_id() == existing
+    assert (tmp_path / "device_id").read_text() == existing
+    assert get_device_id() == existing
+
+
 def test_get_device_id_repairs_empty_file(tmp_path, monkeypatch):
     monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
     (tmp_path / "device_id").write_text("")

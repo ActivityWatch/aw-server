@@ -43,7 +43,7 @@ def test_get_device_id_falls_back_when_hard_links_unsupported(tmp_path, monkeypa
     def unsupported_link(src, dst):
         raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
 
-    monkeypatch.setattr("aw_server.api.os.link", unsupported_link)
+    monkeypatch.setattr("aw_server.api._link", unsupported_link)
     device_id = get_device_id()
     UUID(device_id)
     assert (tmp_path / "device_id").read_text() == device_id
@@ -53,7 +53,41 @@ def test_get_device_id_falls_back_when_hard_links_unsupported(tmp_path, monkeypa
     assert leftovers == []
 
 
+def test_get_device_id_fallback_is_stable_across_concurrent_callers(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+
+    def unsupported_link(src, dst):
+        raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
+
+    monkeypatch.setattr("aw_server.api._link", unsupported_link)
+    barrier = threading.Barrier(8)
+
+    def blocked_uuid4():
+        barrier.wait()
+        return uuid4()
+
+    monkeypatch.setattr("aw_server.api.uuid4", blocked_uuid4)
+    results = [None] * 8
+
+    def worker(i):
+        results[i] = get_device_id()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert all(results)
+    assert len(set(results)) == 1
+    UUID(results[0])
+    assert (tmp_path / "device_id").read_text() == results[0]
+
+
 def test_get_device_id_returns_existing_file(tmp_path, monkeypatch):
     monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
-    (tmp_path / "device_id").write_text("already-set")
-    assert get_device_id() == "already-set"
+    existing = str(uuid4())
+    (tmp_path / "device_id").write_text(existing)
+    assert get_device_id() == existing

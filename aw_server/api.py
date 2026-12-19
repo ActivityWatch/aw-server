@@ -1,4 +1,5 @@
 import copy
+import errno
 import functools
 import json
 import logging
@@ -18,7 +19,7 @@ from typing import (
     Optional,
     Set,
 )
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import iso8601
 from aw_core.dirs import get_data_dir
@@ -48,19 +49,28 @@ class ImportRollbackError(RuntimeError):
     """
 
 
+# Indirection so tests can simulate a filesystem without hard-link support.
+_link = os.link
+
+
 def _read_device_id(path: Path) -> str:
-    """Read the published id, waiting out a just-created empty file.
+    """Read the published id, waiting out an in-progress write.
 
     The exclusive-creation fallback below creates the path before writing it,
-    so a concurrent reader can observe it empty for a moment. Retry briefly
-    instead of returning an empty id.
+    so a concurrent reader can observe it empty or truncated for a moment.
+    Retry until the content parses as a UUID; the fallback is only used for
+    ids this module creates, so a complete value is always a UUID.
     """
+    value = ""
     for _ in range(100):
         with open(path) as f:
             value = f.read()
-        if value:
+        try:
+            UUID(value)
+        except ValueError:
+            time.sleep(0.001)
+        else:
             return value
-        time.sleep(0.001)
     return value
 
 
@@ -82,12 +92,16 @@ def get_device_id() -> str:
         with os.fdopen(fd, "w") as f:
             f.write(uuid)
         try:
-            os.link(tmp, path)
+            _link(tmp, path)
         except FileExistsError:
             pass  # Another caller published first; read its id below.
-        except OSError:
-            # No hard-link support on this filesystem. Exclusive creation lets
-            # exactly one caller create the path; losers read the winner.
+        except OSError as e:
+            # Only fall back when the filesystem cannot do hard links. Other
+            # errors (ENOSPC, EACCES on the directory, ...) must surface.
+            if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+                raise
+            # Exclusive creation lets exactly one caller create the path;
+            # losers read the winner.
             try:
                 fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             except FileExistsError:

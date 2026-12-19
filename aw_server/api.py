@@ -68,13 +68,17 @@ _UUID_TEMPLATE = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 
 
 def _could_be_partial_uuid(value: str) -> bool:
-    """Whether ``value`` is a prefix of the canonical UUID this module writes.
+    """Whether ``value`` is a crashed write of this module's canonical UUID.
 
-    A crashed exclusive-creation writer can leave an empty or truncated file;
-    only such a prefix is repaired. Any other content predates this module's
-    ids and is returned unchanged.
+    A crashed exclusive-creation writer can leave an empty file or a truncated
+    UUID. Only those are repaired: empty, or a template prefix long enough to
+    contain the first dash. Shorter hex-only content (``deadbeef``, ``cafe``)
+    is a plausible hand-set id, so it is returned unchanged like any other
+    non-UUID value.
     """
-    if len(value) > len(_UUID_TEMPLATE):
+    if not value:
+        return True
+    if len(value) > len(_UUID_TEMPLATE) or len(value) <= 8 or value[8] != "-":
         return False
     return all(
         expected == "x" and char in "0123456789abcdefABCDEF" or expected == char
@@ -220,9 +224,11 @@ def get_device_id() -> str:
         except FileNotFoundError:
             pass  # The temp file may already be gone; nothing left to clean up.
     value = _read_device_id(path)
-    if value is None:
-        raise RuntimeError(f"device_id at {path} was not published as a valid UUID")
-    return value
+    if value is not None:
+        return value
+    # The winning writer stalled or crashed before writing a complete id.
+    # Converge on a repair instead of failing every caller.
+    return _repair_device_id(path)
 
 
 def check_bucket_exists(f):

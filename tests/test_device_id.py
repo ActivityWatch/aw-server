@@ -1,5 +1,6 @@
 import errno
 import threading
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from aw_server.api import get_device_id
@@ -127,9 +128,10 @@ def test_get_device_id_keeps_non_uuid_file(tmp_path, monkeypatch):
     # fork) is not a crashed write. Replacing it would silently change the
     # server's device identity and split it from its existing buckets.
     monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
-    (tmp_path / "device_id").write_text("my-laptop")
-    assert get_device_id() == "my-laptop"
-    assert (tmp_path / "device_id").read_text() == "my-laptop"
+    for existing in ("my-laptop", "deadbeef", "cafe"):
+        (tmp_path / "device_id").write_text(existing)
+        assert get_device_id() == existing
+        assert (tmp_path / "device_id").read_text() == existing
 
 
 def test_link_unsupported_errnos_cover_macos_enotsup():
@@ -151,6 +153,8 @@ def test_get_device_id_repair_is_stable_across_concurrent_callers(
         try:
             barrier.wait(timeout=0.2)
         except threading.BrokenBarrierError:
+            # Once repairs are serialized only the lock winner calls uuid4,
+            # so the barrier times out instead of being met by 8 callers.
             pass
         return uuid4()
 
@@ -176,3 +180,16 @@ def test_get_device_id_repair_is_stable_across_concurrent_callers(
         if p.name.startswith(".device_id.") or p.name.endswith(".repair-lock")
     ]
     assert leftovers == []
+
+
+def test_get_device_id_repairs_after_stalled_publish(tmp_path, monkeypatch):
+    # A publish that created the path but never wrote it must converge on a
+    # repair, not raise for every caller.
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+
+    def stalled_link(src, dst):
+        Path(dst).write_text("")
+
+    monkeypatch.setattr("aw_server.api._link", stalled_link)
+    device_id = get_device_id()
+    UUID(device_id)

@@ -115,12 +115,16 @@ def test_get_device_id_repairs_empty_file(tmp_path, monkeypatch):
     assert get_device_id() == device_id
 
 
-def test_get_device_id_repairs_partial_file(tmp_path, monkeypatch):
+def test_get_device_id_keeps_uuid_prefix_shaped_file(tmp_path, monkeypatch):
+    # Non-empty content is a published id, never a crashed write: publishes
+    # are atomic, so a partial UUID can no longer be produced. A hand-set id
+    # that merely looks like a UUID prefix must not be replaced (silently
+    # changing the device identity), which is why no content is inspected.
     monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
-    (tmp_path / "device_id").write_text(str(uuid4())[:10])
-    device_id = get_device_id()
-    UUID(device_id)
-    assert (tmp_path / "device_id").read_text() == device_id
+    for existing in (str(uuid4())[:10], "deadbeef-cafe"):
+        (tmp_path / "device_id").write_text(existing)
+        assert get_device_id() == existing
+        assert (tmp_path / "device_id").read_text() == existing
 
 
 def test_get_device_id_keeps_non_uuid_file(tmp_path, monkeypatch):
@@ -174,12 +178,12 @@ def test_get_device_id_repair_is_stable_across_concurrent_callers(
     assert len(set(results)) == 1
     UUID(results[0])
     assert (tmp_path / "device_id").read_text() == results[0]
-    leftovers = [
-        p
-        for p in tmp_path.iterdir()
-        if p.name.startswith(".device_id.") or p.name.endswith(".repair-lock")
-    ]
+    # Temp files are cleaned up; the lock file is deliberately left in place
+    # (unlinking a lock another process may be waiting on is itself a race).
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".device_id.")]
     assert leftovers == []
+    assert (tmp_path / "device_id.lock").exists()
+    assert get_device_id() == results[0]
 
 
 def test_get_device_id_repairs_after_stalled_publish(tmp_path, monkeypatch):

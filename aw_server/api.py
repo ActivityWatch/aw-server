@@ -53,13 +53,14 @@ class ImportRollbackError(RuntimeError):
 _link = os.link
 
 
-def _read_device_id(path: Path) -> str:
+def _read_device_id(path: Path) -> Optional[str]:
     """Read the published id, waiting out an in-progress write.
 
     The exclusive-creation fallback below creates the path before writing it,
     so a concurrent reader can observe it empty or truncated for a moment.
     Retry until the content parses as a UUID; the fallback is only used for
-    ids this module creates, so a complete value is always a UUID.
+    ids this module creates, so a complete value is always a UUID. Returns
+    None if no complete UUID appears within the retry window.
     """
     value = ""
     for _ in range(100):
@@ -71,7 +72,25 @@ def _read_device_id(path: Path) -> str:
             time.sleep(0.001)
         else:
             return value
-    return value
+    return None
+
+
+def _publish_device_id(path: Path, device_id: str) -> None:
+    """Atomically replace the path with a fully written id.
+
+    Used to repair an empty or partial file left by a crashed fallback writer;
+    os.replace works on filesystems without hard-link support.
+    """
+    fd, tmp = tempfile.mkstemp(prefix=".device_id.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(device_id)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 def get_device_id() -> str:
@@ -85,7 +104,14 @@ def get_device_id() -> str:
     """
     path = Path(get_data_dir("aw-server")) / "device_id"
     if path.exists():
-        return _read_device_id(path)
+        value = _read_device_id(path)
+        if value is not None:
+            return value
+        # A crashed fallback writer left an empty or partial file. Repair it
+        # rather than returning a malformed id.
+        uuid = str(uuid4())
+        _publish_device_id(path, uuid)
+        return _read_device_id(path) or uuid
     uuid = str(uuid4())
     fd, tmp = tempfile.mkstemp(prefix=".device_id.", dir=str(path.parent))
     try:
@@ -101,7 +127,8 @@ def get_device_id() -> str:
             if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
                 raise
             # Exclusive creation lets exactly one caller create the path;
-            # losers read the winner.
+            # losers read the winner. This publish is not atomic, so readers
+            # validate the result as a UUID and repair a partial write.
             try:
                 fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             except FileExistsError:
@@ -114,7 +141,10 @@ def get_device_id() -> str:
             os.unlink(tmp)
         except FileNotFoundError:
             pass  # The temp file may already be gone; nothing left to clean up.
-    return _read_device_id(path)
+    value = _read_device_id(path)
+    if value is None:
+        raise RuntimeError(f"device_id at {path} was not published as a valid UUID")
+    return value
 
 
 def check_bucket_exists(f):

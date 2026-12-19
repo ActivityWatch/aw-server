@@ -91,3 +91,20 @@ def test_get_device_id_returns_existing_file(tmp_path, monkeypatch):
     existing = str(uuid4())
     (tmp_path / "device_id").write_text(existing)
     assert get_device_id() == existing
+
+
+def test_get_device_id_repairs_empty_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    (tmp_path / "device_id").write_text("")
+    device_id = get_device_id()
+    UUID(device_id)
+    assert (tmp_path / "device_id").read_text() == device_id
+    assert get_device_id() == device_id
+
+
+def test_get_device_id_repairs_partial_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    (tmp_path / "device_id").write_text(str(uuid4())[:10])
+    device_id = get_device_id()
+    UUID(device_id)
+    assert (tmp_path / "device_id").read_text() == device_id

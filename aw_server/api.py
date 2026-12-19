@@ -130,7 +130,7 @@ def get_device_id() -> str:
             # losers read the winner. This publish is not atomic, so readers
             # validate the result as a UUID and repair a partial write.
             try:
-                fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 pass  # Another caller created it first; read its id below.
             else:

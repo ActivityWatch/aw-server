@@ -157,3 +157,56 @@ def test_heartbeat_nonfinite_pulsetime(flask_client, bucket, pulsetime, seeded):
     )
     assert followup.status_code == 200
     assert followup.json["duration"] == (2 if seeded else 0)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"timestamp": TS, "duration": 1e12, "data": {}},
+        {"timestamp": "9999-12-31T23:59:59Z", "duration": 10, "data": {}},
+        {"timestamp": "0001-01-01T00:00:00Z", "duration": -10, "data": {}},
+    ],
+)
+def test_post_events_overflowing_duration_or_timestamp(flask_client, bucket, event):
+    r = flask_client.post(f"/api/0/buckets/{bucket}/events", json=event)
+    assert_bad_request(r, "Invalid event")
+    r_list = flask_client.post(f"/api/0/buckets/{bucket}/events", json=[event])
+    assert_bad_request(r_list, "Invalid event")
+
+
+def test_heartbeat_overflowing_pulsetime(flask_client, bucket):
+    endpoint = f"/api/0/buckets/{bucket}/heartbeat"
+    heartbeat = {"timestamp": TS, "duration": 0, "data": {"app": "test"}}
+    assert (
+        flask_client.post(
+            endpoint, query_string={"pulsetime": "1"}, json=heartbeat
+        ).status_code
+        == 200
+    )
+    r = flask_client.post(
+        endpoint,
+        query_string={"pulsetime": "1e12"},
+        json=dict(heartbeat, timestamp="2026-01-01T00:00:02Z"),
+    )
+    assert_bad_request(r, "pulsetime")
+
+
+def test_heartbeat_near_max_timestamp_overflows_pulsetime(flask_client, bucket):
+    endpoint = f"/api/0/buckets/{bucket}/heartbeat"
+    heartbeat = {
+        "timestamp": "9999-12-31T23:59:55Z",
+        "duration": 0,
+        "data": {"app": "test"},
+    }
+    assert (
+        flask_client.post(
+            endpoint, query_string={"pulsetime": "1"}, json=heartbeat
+        ).status_code
+        == 200
+    )
+    r = flask_client.post(
+        endpoint,
+        query_string={"pulsetime": "10"},
+        json=dict(heartbeat, timestamp="9999-12-31T23:59:56Z"),
+    )
+    assert_bad_request(r, "pulsetime")

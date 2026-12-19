@@ -152,13 +152,21 @@ def _parse_arg(args, name: str, parse: Callable[[str], T]) -> Optional[T]:
         raise BadRequest("InvalidParameter", f"Invalid value for parameter {name}: {e}")
 
 
+# Maximum allowed pulsetime in seconds (1 year). Larger values cannot be
+# meaningfully used for heartbeat merging and can overflow datetime arithmetic.
+MAX_PULSETIME = 365 * 24 * 3600
+
+
 def _parse_event(data) -> Event:
     """Construct an Event from client JSON, raising BadRequest on malformed input."""
     if not isinstance(data, dict):
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
     try:
-        return Event(**repair_surrogates(data))
-    except (ValueError, TypeError) as e:
+        event = Event(**repair_surrogates(data))
+        if event.timestamp is not None:
+            _ = event.timestamp + event.duration
+        return event
+    except (ValueError, TypeError, OverflowError) as e:
         raise BadRequest("InvalidEvent", f"Invalid event: {e}")
 
 
@@ -406,8 +414,11 @@ class HeartbeatResource(Resource):
         pulsetime = _parse_arg(request.args, "pulsetime", float)
         if pulsetime is None:
             raise BadRequest("MissingParameter", "Missing required parameter pulsetime")
-        if not math.isfinite(pulsetime):
-            raise BadRequest("InvalidParameter", "Parameter pulsetime must be finite")
+        if not math.isfinite(pulsetime) or abs(pulsetime) > MAX_PULSETIME:
+            raise BadRequest(
+                "InvalidParameter",
+                f"Parameter pulsetime must be finite and within +/-{MAX_PULSETIME}s",
+            )
 
         # This lock is meant to ensure that only one heartbeat is processed at a time,
         # as the heartbeat function is not thread-safe.
@@ -420,6 +431,8 @@ class HeartbeatResource(Resource):
             return {"message": "Server busy, try again later"}, 503
         try:
             event = current_app.api.heartbeat(bucket_id, heartbeat, pulsetime)
+        except OverflowError as e:
+            raise BadRequest("InvalidParameter", f"Invalid pulsetime or timestamp: {e}")
         finally:
             self.lock.release()
         return event.to_json_dict(), 200

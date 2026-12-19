@@ -90,7 +90,7 @@ def _publish_device_id(path: Path, device_id: str) -> None:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
-            pass
+            pass  # os.replace already consumed the temp file; nothing to clean up.
 
 
 def get_device_id() -> str:

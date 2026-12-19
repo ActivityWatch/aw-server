@@ -1,16 +1,26 @@
+import errno
 import threading
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from aw_server.api import get_device_id
 
 
 def test_get_device_id_is_stable_across_concurrent_first_calls(tmp_path, monkeypatch):
     monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+
+    # uuid4 runs only after a caller has passed the exists() check. Blocking
+    # there puts every caller on the publish path, so losers really do hit
+    # FileExistsError instead of finding the file already present.
     barrier = threading.Barrier(8)
+
+    def blocked_uuid4():
+        barrier.wait()
+        return uuid4()
+
+    monkeypatch.setattr("aw_server.api.uuid4", blocked_uuid4)
     results = [None] * 8
 
     def worker(i):
-        barrier.wait()
         results[i] = get_device_id()
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
@@ -23,6 +33,22 @@ def test_get_device_id_is_stable_across_concurrent_first_calls(tmp_path, monkeyp
     assert len(set(results)) == 1
     UUID(results[0])
     assert (tmp_path / "device_id").read_text() == results[0]
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".device_id.")]
+    assert leftovers == []
+
+
+def test_get_device_id_falls_back_when_hard_links_unsupported(tmp_path, monkeypatch):
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+
+    def unsupported_link(src, dst):
+        raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
+
+    monkeypatch.setattr("aw_server.api.os.link", unsupported_link)
+    device_id = get_device_id()
+    UUID(device_id)
+    assert (tmp_path / "device_id").read_text() == device_id
+    # A second call returns the published id, not a new one.
+    assert get_device_id() == device_id
     leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".device_id.")]
     assert leftovers == []
 

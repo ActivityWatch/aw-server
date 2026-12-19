@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from socket import gethostname
@@ -47,18 +48,34 @@ class ImportRollbackError(RuntimeError):
     """
 
 
+def _read_device_id(path: Path) -> str:
+    """Read the published id, waiting out a just-created empty file.
+
+    The exclusive-creation fallback below creates the path before writing it,
+    so a concurrent reader can observe it empty for a moment. Retry briefly
+    instead of returning an empty id.
+    """
+    for _ in range(100):
+        with open(path) as f:
+            value = f.read()
+        if value:
+            return value
+        time.sleep(0.001)
+    return value
+
+
 def get_device_id() -> str:
     """Return the stable server device id, creating it once if missing.
 
     Concurrent first callers used to each write their own UUID (or read the
     file while it was still empty) because existence-check then write is not
     atomic. Write to a sibling temp file and publish with os.link so only one
-    id can appear; losers read the winner.
+    id can appear; losers read the winner. Filesystems without hard links
+    (FAT/exFAT, some FUSE/SMB mounts) fall back to exclusive creation.
     """
     path = Path(get_data_dir("aw-server")) / "device_id"
     if path.exists():
-        with open(path) as f:
-            return f.read()
+        return _read_device_id(path)
     uuid = str(uuid4())
     fd, tmp = tempfile.mkstemp(prefix=".device_id.", dir=str(path.parent))
     try:
@@ -67,14 +84,23 @@ def get_device_id() -> str:
         try:
             os.link(tmp, path)
         except FileExistsError:
-            pass
+            pass  # Another caller published first; read its id below.
+        except OSError:
+            # No hard-link support on this filesystem. Exclusive creation lets
+            # exactly one caller create the path; losers read the winner.
+            try:
+                fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                pass  # Another caller created it first; read its id below.
+            else:
+                with os.fdopen(fd2, "w") as f:
+                    f.write(uuid)
     finally:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
-            pass
-    with open(path) as f:
-        return f.read()
+            pass  # The temp file may already be gone; nothing left to clean up.
+    return _read_device_id(path)
 
 
 def check_bucket_exists(f):

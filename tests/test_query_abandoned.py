@@ -67,6 +67,20 @@ def test_stops_between_bucket_fetches_of_one_timeperiod(api, fetched, max_events
     assert len(fetched) == 1
 
 
+def test_retry_reuses_periods_finished_before_the_disconnect(api, fetched):
+    cached_api = ServerAPI(db=api.db, testing=True, query_cache=True)
+    q = 'a = query_bucket("a"); b = query_bucket("b"); RETURN = [a, b];'
+    # Both buckets of the first day, then one of the second day's.
+    with pytest.raises(QueryAbandoned, match="1 of 3 timeperiods done"):
+        cached_api.query2("t", q, DAYS, is_abandoned=lambda: len(fetched) >= 3)
+    assert fetched == [START, START, START + timedelta(days=1)]
+
+    fetched.clear()
+    result = cached_api.query2("t", q, DAYS)
+    assert [len(events) for events in result[0]] == [1, 1]
+    assert fetched == [START + timedelta(days=d) for d in (1, 1, 2, 2)]
+
+
 def test_client_disconnected():
     server, client = socket.socketpair()
     with server, client:

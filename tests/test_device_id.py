@@ -120,3 +120,59 @@ def test_get_device_id_repairs_partial_file(tmp_path, monkeypatch):
     device_id = get_device_id()
     UUID(device_id)
     assert (tmp_path / "device_id").read_text() == device_id
+
+
+def test_get_device_id_keeps_non_uuid_file(tmp_path, monkeypatch):
+    # An id predating this module's uuid4 values (hand-set, or migrated from a
+    # fork) is not a crashed write. Replacing it would silently change the
+    # server's device identity and split it from its existing buckets.
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    (tmp_path / "device_id").write_text("my-laptop")
+    assert get_device_id() == "my-laptop"
+    assert (tmp_path / "device_id").read_text() == "my-laptop"
+
+
+def test_link_unsupported_errnos_cover_macos_enotsup():
+    from aw_server import api
+
+    assert errno.ENOTSUP in api._LINK_UNSUPPORTED_ERRNOS
+
+
+def test_get_device_id_repair_is_stable_across_concurrent_callers(
+    tmp_path, monkeypatch
+):
+    # Two callers finding the same crashed (empty) file must not each publish
+    # and return a different id.
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    (tmp_path / "device_id").write_text("")
+    barrier = threading.Barrier(8)
+
+    def blocked_uuid4():
+        try:
+            barrier.wait(timeout=0.2)
+        except threading.BrokenBarrierError:
+            pass
+        return uuid4()
+
+    monkeypatch.setattr("aw_server.api.uuid4", blocked_uuid4)
+    results = [None] * 8
+
+    def worker(i):
+        results[i] = get_device_id()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert all(results)
+    assert len(set(results)) == 1
+    UUID(results[0])
+    assert (tmp_path / "device_id").read_text() == results[0]
+    leftovers = [
+        p
+        for p in tmp_path.iterdir()
+        if p.name.startswith(".device_id.") or p.name.endswith(".repair-lock")
+    ]
+    assert leftovers == []

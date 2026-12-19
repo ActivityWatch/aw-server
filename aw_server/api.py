@@ -52,28 +52,61 @@ class ImportRollbackError(RuntimeError):
 # Indirection so tests can simulate a filesystem without hard-link support.
 _link = os.link
 
+# Filesystems that cannot create hard links. EOPNOTSUPP and ENOTSUP are the
+# same value on Linux but differ on macOS (102 vs 45), where link(2) documents
+# ENOTSUP for msdos/exFAT volumes.
+_LINK_UNSUPPORTED_ERRNOS = tuple(
+    {
+        errno.EOPNOTSUPP,
+        getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+        errno.EPERM,
+        errno.ENOSYS,
+    }
+)
+
+_UUID_TEMPLATE = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+
+
+def _could_be_partial_uuid(value: str) -> bool:
+    """Whether ``value`` is a prefix of the canonical UUID this module writes.
+
+    A crashed exclusive-creation writer can leave an empty or truncated file;
+    only such a prefix is repaired. Any other content predates this module's
+    ids and is returned unchanged.
+    """
+    if len(value) > len(_UUID_TEMPLATE):
+        return False
+    return all(
+        expected == "x" and char in "0123456789abcdefABCDEF" or expected == char
+        for char, expected in zip(value, _UUID_TEMPLATE)
+    )
+
 
 def _read_device_id(path: Path) -> Optional[str]:
     """Read the published id, waiting out an in-progress write.
 
     The exclusive-creation fallback below creates the path before writing it,
     so a concurrent reader can observe it empty or truncated for a moment.
-    Retry until the content parses as a UUID; the fallback is only used for
-    ids this module creates, so a complete value is always a UUID. Returns
-    None if no complete UUID appears within the retry window.
+    Retry while the content is a prefix of a UUID. Returns None when the file
+    still holds an empty or partial UUID after the retry window (a crashed
+    write); that is the only content this module repairs.
 
     Whitespace around the value is tolerated (a hand-edited file written with
     ``echo`` has a trailing newline) and the file is returned unchanged, as
     before this change. Replacing such a file would silently change the
-    server's device identity.
+    server's device identity. Content that is not UUID-like at all is also
+    returned unchanged, for the same reason.
     """
     value = ""
     for _ in range(100):
         with open(path) as f:
             value = f.read()
+        stripped = value.strip()
         try:
-            UUID(value.strip())
+            UUID(stripped)
         except ValueError:
+            if not _could_be_partial_uuid(stripped):
+                return value
             time.sleep(0.001)
         else:
             return value
@@ -98,6 +131,48 @@ def _publish_device_id(path: Path, device_id: str) -> None:
             pass  # os.replace already consumed the temp file; nothing to clean up.
 
 
+# A repair lock older than this is assumed to belong to a crashed process.
+_REPAIR_LOCK_STALE_SECONDS = 10
+
+
+def _repair_device_id(path: Path) -> str:
+    """Repair an empty or partial file exactly once across concurrent callers.
+
+    The repair replaces the file, so an exclusive lock serializes the writers;
+    without it two callers could each publish and return a different id.
+    """
+    lock = path.with_name(path.name + ".repair-lock")
+    for _ in range(200):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                if time.time() - os.stat(lock).st_mtime > _REPAIR_LOCK_STALE_SECONDS:
+                    os.unlink(lock)
+                    continue
+            except FileNotFoundError:
+                continue
+            value = _read_device_id(path)
+            if value is not None:
+                return value
+            time.sleep(0.001)
+            continue
+        try:
+            value = _read_device_id(path)
+            if value is not None:
+                return value
+            uuid = str(uuid4())
+            _publish_device_id(path, uuid)
+            return uuid
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(lock)
+            except FileNotFoundError:
+                pass
+    raise RuntimeError(f"could not repair device_id at {path}")
+
+
 def get_device_id() -> str:
     """Return the stable server device id, creating it once if missing.
 
@@ -114,9 +189,7 @@ def get_device_id() -> str:
             return value
         # A crashed fallback writer left an empty or partial file. Repair it
         # rather than returning a malformed id.
-        uuid = str(uuid4())
-        _publish_device_id(path, uuid)
-        return _read_device_id(path) or uuid
+        return _repair_device_id(path)
     uuid = str(uuid4())
     fd, tmp = tempfile.mkstemp(prefix=".device_id.", dir=str(path.parent))
     try:
@@ -129,7 +202,7 @@ def get_device_id() -> str:
         except OSError as e:
             # Only fall back when the filesystem cannot do hard links. Other
             # errors (ENOSPC, EACCES on the directory, ...) must surface.
-            if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+            if e.errno not in _LINK_UNSUPPORTED_ERRNOS:
                 raise
             # Exclusive creation lets exactly one caller create the path;
             # losers read the winner. This publish is not atomic, so readers

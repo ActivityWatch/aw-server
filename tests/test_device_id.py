@@ -1,9 +1,12 @@
 import errno
+import os
 import threading
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from aw_server.api import get_device_id
+import pytest
+
+from aw_server.api import _lock_device_id, get_device_id
 
 
 def test_get_device_id_is_stable_across_concurrent_first_calls(tmp_path, monkeypatch):
@@ -222,3 +225,66 @@ def test_get_device_id_repairs_after_stalled_publish(tmp_path, monkeypatch):
     monkeypatch.setattr("aw_server.api._link", stalled_link)
     device_id = get_device_id()
     UUID(device_id)
+
+
+def test_get_device_id_survives_windows_sharing_violation_on_temp_unlink(
+    tmp_path, monkeypatch
+):
+    """A reader holding the file open makes unlinking the temp name fail on Windows."""
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    real_unlink = os.unlink
+    failures = {"left": 3}
+
+    def busy_unlink(path, *args, **kwargs):
+        if Path(path).name.startswith(".device_id.") and failures["left"]:
+            failures["left"] -= 1
+            raise PermissionError(errno.EACCES, "sharing violation")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("aw_server.api.os.unlink", busy_unlink)
+    device_id = get_device_id()
+    UUID(device_id)
+    assert (tmp_path / "device_id").read_text() == device_id
+    assert failures["left"] == 0
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(".device_id.")]
+    assert leftovers == []
+
+
+def test_get_device_id_keeps_id_when_temp_cannot_be_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr("aw_server.api.get_data_dir", lambda _: str(tmp_path))
+    monkeypatch.setattr("aw_server.api.time.sleep", lambda _: None)
+
+    def always_busy(path, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "sharing violation")
+
+    monkeypatch.setattr("aw_server.api.os.unlink", always_busy)
+    device_id = get_device_id()
+    assert (tmp_path / "device_id").read_text() == device_id
+
+
+def test_lock_failure_on_unsupported_filesystem_is_not_retried(tmp_path, monkeypatch):
+    calls = []
+
+    def no_locks(fd):
+        calls.append(fd)
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    monkeypatch.setattr("aw_server.api._try_lock", no_locks)
+    with pytest.raises(OSError) as exc:
+        _lock_device_id(tmp_path / "device_id.lock")
+    assert exc.value.errno == errno.ENOLCK
+    assert len(calls) == 1
+
+
+def test_lock_contention_is_retried_until_released(tmp_path, monkeypatch):
+    calls = []
+
+    def contended_twice(fd):
+        calls.append(fd)
+        if len(calls) < 3:
+            raise OSError(errno.EWOULDBLOCK, "held")
+
+    monkeypatch.setattr("aw_server.api._try_lock", contended_twice)
+    fd = _lock_device_id(tmp_path / "device_id.lock")
+    os.close(fd)
+    assert len(calls) == 3

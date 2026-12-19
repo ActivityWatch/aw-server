@@ -71,6 +71,12 @@ _LINK_UNSUPPORTED_ERRNOS = tuple(
 
 _DEVICE_ID_LOCK_TIMEOUT_SECONDS = 10
 
+# Errnos meaning "another process holds the lock": flock gives EWOULDBLOCK,
+# msvcrt.locking gives EACCES (or EDEADLK after its internal retries). Anything
+# else (ENOLCK, EOPNOTSUPP, EBADF) is a filesystem that cannot lock at all and
+# will never succeed, so it must not be retried.
+_LOCK_CONTENDED_ERRNOS = (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EDEADLK)
+
 
 def _try_lock(fd: int) -> None:
     """Take an exclusive lock on ``fd`` without blocking; raise OSError if held."""
@@ -112,10 +118,13 @@ def _lock_device_id(lock: Path) -> int:
         try:
             _try_lock(fd)
             return fd
-        except OSError:
+        except OSError as e:
+            if e.errno not in _LOCK_CONTENDED_ERRNOS:
+                os.close(fd)
+                raise
             if time.monotonic() >= deadline:
                 os.close(fd)
-                raise RuntimeError(f"could not lock {lock}") from None
+                raise RuntimeError(f"could not lock {lock}") from e
             time.sleep(0.001)
 
 
@@ -204,6 +213,30 @@ def _repair_device_id(path: Path) -> str:
         os.close(fd)
 
 
+def _discard_temp(tmp: str) -> None:
+    """Remove the temp name after publishing, best effort.
+
+    After a successful hard link ``tmp`` and ``device_id`` are two names for one
+    file. On Windows, unlinking one name needs DELETE access to the file, and a
+    concurrent reader that holds it open (Python's open() omits
+    FILE_SHARE_DELETE) makes that fail with PermissionError. The reader closes
+    within microseconds, so retry briefly; if it still fails, leave the harmless
+    ``.device_id.*`` temp rather than fail a caller whose id is already
+    published.
+    """
+    for attempt in range(100):
+        try:
+            os.unlink(tmp)
+            return
+        except FileNotFoundError:
+            return  # Already gone; nothing left to clean up.
+        except PermissionError:
+            if attempt == 99:
+                logger.warning("could not remove temporary device id file %s", tmp)
+                return
+            time.sleep(0.001)
+
+
 def get_device_id() -> str:
     """Return the stable server device id, creating it once if missing.
 
@@ -240,10 +273,7 @@ def get_device_id() -> str:
             # publish atomically; readers never see a partial id.
             _publish_if_absent(path, device_id)
     finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass  # The temp file may already be gone; nothing left to clean up.
+        _discard_temp(tmp)
     value = _read_device_id(path)
     if value is not None:
         return value
@@ -460,9 +490,10 @@ class ServerAPI:
                 if index:
                     yield ","
                 yield json.dumps(bid, cls=SurrogateSafeJSONEncoder) + ":"
-                yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
-                    :-1
-                ] + ',"events":['
+                yield (
+                    json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[:-1]
+                    + ',"events":['
+                )
                 with closing(self.db[bid].iter_events()) as events:
                     for event_index, event in enumerate(events):
                         if event_index:

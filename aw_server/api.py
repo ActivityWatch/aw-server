@@ -732,10 +732,14 @@ class ServerAPI:
                 if self.query_max_events > 0
                 else self.db
             )
-            if qc is None or not qc.cacheable(period):
+            if (
+                qc is None
+                or not qc.cacheable(period)
+                or QueryCache.reads_outside_period(query)
+            ):
                 result.append(query2.query(name, query, starttime, endtime, db))
                 continue
-            key = QueryCache.key(query, period)
+            key = QueryCache.key(query, period, name)
             cached = qc.get(key)
             if cached is not None:
                 result.append(cached)

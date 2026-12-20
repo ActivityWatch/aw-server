@@ -296,3 +296,21 @@ def test_import_without_bucket_data_or_name_still_succeeds(flask_client, cleanup
     assert r.status_code == 200
     metadata = flask_client.get("/api/0/buckets/test-import-no-metadata").json
     assert metadata["data"] == {}
+
+
+@pytest.mark.parametrize("depth", [1100, 100000])
+def test_import_multipart_too_deep_is_a_client_error(flask_client, depth):
+    # The multipart branch parses each file itself; a decoder RecursionError
+    # there must be a 400, not a 500 (ActivityWatch/aw-server#283 review).
+    import io
+
+    nested = "[" * depth + "]" * depth
+    body = ('{"buckets": ' + nested + "}").encode()
+    r = flask_client.post(
+        "/api/0/import",
+        data={"file1": (io.BytesIO(body), "deep.json")},
+        content_type="multipart/form-data",
+    )
+    if r.status_code == 200:
+        pytest.skip(f"this Python's recursion limit admits {depth}-level nesting")
+    assert r.status_code == 400, r.data

@@ -1,4 +1,3 @@
-import json
 import math
 import re
 import traceback
@@ -560,7 +559,7 @@ class ImportAllResource(Resource):
                 # Import every file as one batch, so a failure rolls back all of them.
                 buckets = {}
                 for filename, f in request.files.items():
-                    file_buckets = json.loads(f.stream.read())["buckets"]
+                    file_buckets = current_app.json.loads(f.stream.read())["buckets"]
                     if not isinstance(file_buckets, dict):
                         raise ValueError(
                             "'buckets' must be an object mapping bucket IDs to buckets"

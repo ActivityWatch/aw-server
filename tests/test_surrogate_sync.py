@@ -225,18 +225,22 @@ def test_bucket_metadata_colliding_keys_are_rejected(flask_client, bucket, keys)
     body = _bucket_body('{"nested":{' + keys + "}}")
     before = flask_client.get(f"/api/0/buckets/{bucket}").get_json()
 
-    created = _post_raw(flask_client, f"/api/0/buckets/{bucket}-new", body)
-    updated = flask_client.put(
-        f"/api/0/buckets/{bucket}", data=body, content_type="application/json"
-    )
-    for r in (created, updated):
-        assert r.status_code == 400, r.data
-        assert "collid" in r.get_json()["message"].lower()
+    try:
+        created = _post_raw(flask_client, f"/api/0/buckets/{bucket}-new", body)
+        updated = flask_client.put(
+            f"/api/0/buckets/{bucket}", data=body, content_type="application/json"
+        )
+        for r in (created, updated):
+            assert r.status_code == 400, r.data
+            assert "collid" in r.get_json()["message"].lower()
 
-    listing = flask_client.get("/api/0/buckets/")
-    assert listing.status_code == 200, listing.data
-    assert f"{bucket}-new" not in listing.get_json()
-    assert flask_client.get(f"/api/0/buckets/{bucket}").get_json() == before
+        listing = flask_client.get("/api/0/buckets/")
+        assert listing.status_code == 200, listing.data
+        assert f"{bucket}-new" not in listing.get_json()
+        assert flask_client.get(f"/api/0/buckets/{bucket}").get_json() == before
+    finally:
+        # Exists only if the rejection regressed; it would break every later listing.
+        flask_client.delete(f"/api/0/buckets/{bucket}-new")
 
 
 def test_bucket_metadata_is_stored_repaired(app, flask_client, bucket):

@@ -1,7 +1,7 @@
 import logging
 import os
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import aw_datastore
 import flask.json.provider
@@ -113,6 +113,15 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
         if not may_hold_surrogate(dumped):
             return dumped
         return super().dumps(repair_surrogates(obj), **kwargs)
+
+    def loads(self, s: Union[str, bytes], **kwargs: Any) -> Any:
+        try:
+            return super().loads(s, **kwargs)
+        except RecursionError:
+            # The decoder exceeds the recursion limit on deeply nested input
+            # (about 1000 levels before Python 3.12, far deeper after). As a
+            # ValueError, Flask's bad-JSON handling returns 400, not a 500.
+            raise ValueError("JSON is nested too deeply") from None
 
 
 @root.route("/")

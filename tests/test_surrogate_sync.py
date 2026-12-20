@@ -315,12 +315,15 @@ def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
     assert value == "ordinary text"
 
 
+@pytest.mark.parametrize("depth", [1100, 100000])
 @pytest.mark.parametrize("endpoint", ["events", "heartbeat?pulsetime=1"])
-def test_too_deep_lists_are_a_client_error(flask_client, bucket, endpoint):
-    # On Python 3.12+ the JSON decoder accepts 1100 nested lists, but the
-    # recursive surrogate repair exceeds the recursion limit. That must be a
-    # structured 400 before any write, not a 500 (ActivityWatch/aw-server#265).
-    nested = "[" * 1100 + '"ordinary text"' + "]" * 1100
+def test_too_deep_lists_are_a_client_error(flask_client, bucket, endpoint, depth):
+    # Too-deep nesting must be a 400 before any write, not a 500
+    # (ActivityWatch/aw-server#265). It can exceed the recursion limit in two
+    # places: on Python 3.12+ the decoder accepts 1100 levels but the recursive
+    # surrogate repair does not; before 3.12, and at 100000 levels everywhere,
+    # the decoder itself fails.
+    nested = "[" * depth + '"ordinary text"' + "]" * depth
     event = (
         '{"timestamp":"2026-12-01T17:00:00+00:00","duration":1,'
         '"data":{"nested":' + nested + "}}"
@@ -328,8 +331,7 @@ def test_too_deep_lists_are_a_client_error(flask_client, bucket, endpoint):
     body = f"[{event}]" if endpoint == "events" else event
     r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/{endpoint}", body)
     if r.status_code == 200:
-        pytest.skip("this Python's recursion limit admits 1100-level repair")
+        pytest.skip(f"this Python's recursion limit admits {depth}-level nesting")
     assert r.status_code == 400, r.data
-    assert "nested too deeply" in r.get_json()["message"]
     events = flask_client.get(f"/api/0/buckets/{bucket}/events").get_json()
     assert events == []

@@ -158,6 +158,10 @@ def _parse_event(data) -> Event:
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
     try:
         return Event(**repair_surrogates(data))
+    except RecursionError:
+        # The JSON decoder can accept nesting deeper than the recursive repair
+        # can walk (Python 3.12+); reject it before anything is written.
+        raise BadRequest("InvalidEvent", "Invalid event: data is nested too deeply")
     except (ValueError, TypeError) as e:
         raise BadRequest("InvalidEvent", f"Invalid event: {e}")
 

@@ -212,6 +212,53 @@ def test_colliding_repaired_keys_are_rejected(flask_client, bucket, endpoint, ke
     assert flask_client.get(f"/api/0/buckets/{bucket}/events").get_json() == []
 
 
+def _bucket_body(data: str, client: str = "test") -> str:
+    return (
+        f'{{"client":"{client}","type":"currentwindow","hostname":"test",'
+        f'"data":{data}}}'
+    )
+
+
+@pytest.mark.parametrize("keys", ['"\\ud800":1,"�":2', '"�":2,"\\ud800":1'])
+def test_bucket_metadata_colliding_keys_are_rejected(flask_client, bucket, keys):
+    # Accepting them made every later bucket listing fail (aw-server#263).
+    body = _bucket_body('{"nested":{' + keys + "}}")
+    before = flask_client.get(f"/api/0/buckets/{bucket}").get_json()
+
+    created = _post_raw(flask_client, f"/api/0/buckets/{bucket}-new", body)
+    updated = flask_client.put(
+        f"/api/0/buckets/{bucket}", data=body, content_type="application/json"
+    )
+    for r in (created, updated):
+        assert r.status_code == 400, r.data
+        assert "collid" in r.get_json()["message"].lower()
+
+    listing = flask_client.get("/api/0/buckets/")
+    assert listing.status_code == 200, listing.data
+    assert f"{bucket}-new" not in listing.get_json()
+    assert flask_client.get(f"/api/0/buckets/{bucket}").get_json() == before
+
+
+def test_bucket_metadata_is_stored_repaired(app, flask_client, bucket):
+    new = f"{bucket}-new"
+    body = _bucket_body(
+        '{"cut \\ud835":"\\udc1c","ok":"\\ud835\\udc1c 😀"}', "c \\ud835"
+    )
+    expected = {f"cut {REPLACEMENT}": REPLACEMENT, "ok": "𝐜 😀"}
+    try:
+        assert _post_raw(flask_client, f"/api/0/buckets/{new}", body).status_code == 200
+        r = flask_client.put(
+            f"/api/0/buckets/{bucket}", data=body, content_type="application/json"
+        )
+        assert r.status_code == 200, r.data
+        for bid in (new, bucket):
+            stored = app.api.db.buckets()[bid]
+            assert stored["data"] == expected
+            assert stored["client"] == f"c {REPLACEMENT}"
+    finally:
+        flask_client.delete(f"/api/0/buckets/{new}")
+
+
 @pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
 @pytest.mark.parametrize("ids", [("\ud800", "�"), ("�", "\ud800")])
 def test_streamed_export_rejects_colliding_bucket_ids(

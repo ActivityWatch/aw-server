@@ -57,6 +57,17 @@ def get_device_id() -> str:
         return uuid
 
 
+def _repair_bucket_metadata(**fields: Any) -> Dict[str, Any]:
+    """Repair lone surrogates before a write. Stored keys that collide after
+    repair would fail every later bucket listing, so they are rejected."""
+    try:
+        return repair_surrogates(fields)
+    except RecursionError:
+        raise BadRequest("InvalidBucket", "Bucket data is nested too deeply") from None
+    except ValueError as e:
+        raise BadRequest("InvalidBucket", f"Invalid bucket: {e}") from e
+
+
 def check_bucket_exists(f):
     @functools.wraps(f)
     def g(self, bucket_id, *args, **kwargs):
@@ -424,21 +435,17 @@ class ServerAPI:
             created = datetime.now(timezone.utc)
         if self.db.has_bucket(bucket_id):
             return False
+        metadata = _repair_bucket_metadata(
+            type=event_type, client=client, hostname=hostname, data=data
+        )
         if hostname == "!local":
             info = self.get_info()
-            if data is None:
-                data = {}
-            hostname = info["hostname"]
-            data["device_id"] = info["device_id"]
+            if metadata["data"] is None:
+                metadata["data"] = {}
+            metadata["hostname"] = info["hostname"]
+            metadata["data"]["device_id"] = info["device_id"]
         try:
-            self.db.create_bucket(
-                bucket_id,
-                type=event_type,
-                client=client,
-                hostname=hostname,
-                created=created,
-                data=data,
-            )
+            self.db.create_bucket(bucket_id, created=created, **metadata)
         finally:
             self._invalidate_all()
         return True
@@ -455,14 +462,11 @@ class ServerAPI:
         data: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Update bucket metadata"""
+        metadata = _repair_bucket_metadata(
+            type_id=event_type, client=client, hostname=hostname, data=data
+        )
         try:
-            self.db.update_bucket(
-                bucket_id,
-                type_id=event_type,
-                client=client,
-                hostname=hostname,
-                data=data,
-            )
+            self.db.update_bucket(bucket_id, **metadata)
         finally:
             # hostname/type changes can change what find_bucket() resolves to
             self._invalidate_all()

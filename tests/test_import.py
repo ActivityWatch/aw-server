@@ -1,3 +1,4 @@
+import io
 from datetime import datetime, timezone
 
 import pytest
@@ -299,18 +300,32 @@ def test_import_without_bucket_data_or_name_still_succeeds(flask_client, cleanup
 
 
 @pytest.mark.parametrize("depth", [1100, 100000])
-def test_import_multipart_too_deep_is_a_client_error(flask_client, depth):
-    # The multipart branch parses each file itself; a decoder RecursionError
-    # there must be a 400, not a 500 (ActivityWatch/aw-server#283 review).
-    import io
-
+@pytest.mark.parametrize("upload", ["body", "multipart"])
+def test_import_too_deep_event_is_a_client_error(flask_client, upload, depth):
+    # A well-formed export whose event data is nested too deeply must be a 400
+    # that stores nothing (ActivityWatch/aw-server#265). The decoder fails
+    # before Python 3.12 and at 100000 levels; on 3.12+ it accepts 1100 levels
+    # and the recursive surrogate repair in import_all fails instead.
+    bucket_id = f"test-import-too-deep-{upload}-{depth}"
     nested = "[" * depth + "]" * depth
-    body = ('{"buckets": ' + nested + "}").encode()
-    r = flask_client.post(
-        "/api/0/import",
-        data={"file1": (io.BytesIO(body), "deep.json")},
-        content_type="multipart/form-data",
-    )
+    body = (
+        '{"buckets":{"%s":{"id":"%s","type":"test","client":"test",'
+        '"hostname":"test","created":"2026-12-01T17:00:00+00:00",'
+        '"events":[{"timestamp":"2026-12-01T17:00:00+00:00","duration":1,'
+        '"data":{"nested":%s}}]}}}' % (bucket_id, bucket_id, nested)
+    ).encode()
+    if upload == "multipart":
+        r = flask_client.post(
+            "/api/0/import",
+            data={"file1": (io.BytesIO(body), "deep.json")},
+            content_type="multipart/form-data",
+        )
+    else:
+        r = flask_client.post(
+            "/api/0/import", data=body, content_type="application/json"
+        )
     if r.status_code == 200:
+        flask_client.delete(f"/api/0/buckets/{bucket_id}?force=1")
         pytest.skip(f"this Python's recursion limit admits {depth}-level nesting")
     assert r.status_code == 400, r.data
+    assert bucket_id not in flask_client.get("/api/0/buckets/").get_json()

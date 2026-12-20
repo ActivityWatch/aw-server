@@ -582,6 +582,12 @@ class ImportAllResource(Resource):
             # buckets to clean up before retrying.
             logger.error(f"Import failed with incomplete rollback: {e!r}")
             return {"message": str(e)}, 500
+        except RecursionError:
+            # Nesting the decoder accepts but the recursive surrogate repair (or
+            # a later serialization) cannot walk. import_all has written nothing
+            # or rolled back.
+            logger.warning("Import failed: data is nested too deeply")
+            return {"message": "Import failed: data is nested too deeply"}, 400
         except (KeyError, TypeError, ValueError) as e:
             # Malformed export or a bucket that already exists: the client's
             # fault, so a 400 with a message instead of a traceback.

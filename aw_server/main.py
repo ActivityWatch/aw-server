@@ -34,7 +34,7 @@ def _coerce_api_key(raw: object) -> str:
     return ""
 
 
-def _sqlite_removed_message(testing: bool) -> str:
+def _sqlite_removed_message(testing: bool, section: str = "server") -> str:
     """Tell somebody who still has ``storage = "sqlite"`` where their data is.
 
     Since v0.12.2 every request failed with that storage method, so there is
@@ -49,8 +49,8 @@ def _sqlite_removed_message(testing: bool) -> str:
     lines = [
         'The storage method "sqlite" has been removed. It has not recorded '
         "anything since ActivityWatch v0.12.2. None of your data was deleted.",
-        f'To start recording again, set storage = "peewee" in {config_file} '
-        "(or drop --storage sqlite).",
+        f'To start recording again, set storage = "peewee" under [{section}] '
+        f"in {config_file} (or drop --storage sqlite).",
     ]
     if os.path.isfile(peewee_file):
         lines.append(f'Events recorded with "peewee" are in {peewee_file}')
@@ -85,7 +85,7 @@ def main():
 
     if settings.storage == "sqlite":
         # Logged rather than printed: aw-qt shows the log when a module stops.
-        logger.error(_sqlite_removed_message(settings.testing))
+        logger.error(_sqlite_removed_message(settings.testing, settings.section))
         sys.exit(1)
 
     logger.info(f"Using storage method: {settings.storage}")
@@ -200,6 +200,7 @@ def parse_settings():
     )
     settings.profile = profile
     settings.testing = testing
+    settings.section = section
 
     """ If a argument is not none, override the config value """
     for key, value in vars(args).items():
@@ -215,8 +216,13 @@ def parse_settings():
 
     settings.cors_origins = [o for o in settings.cors_origins.split(",") if o]
 
-    storage_methods = get_storage_methods()
-    storage_method = storage_methods[settings.storage]
+    # main() explains a removed option; the lookup must not fail first, also
+    # once aw-core drops its "sqlite" entry.
+    storage_method = (
+        None
+        if settings.storage == "sqlite"
+        else get_storage_methods()[settings.storage]
+    )
 
     return settings, storage_method
 

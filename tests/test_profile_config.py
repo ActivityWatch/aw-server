@@ -246,3 +246,14 @@ class TestSqliteStorageRemoved:
         (data / "sqlite-testing.v1.db").touch()
         message = start("--testing", "--storage", "sqlite")
         assert str(data / "sqlite-testing.v1.db") in message
+
+    def test_message_names_the_section_that_is_read(self, xdg_tmp, start):
+        _plant_legacy_testing_db(xdg_tmp)
+        message = start("--testing", "--storage", "sqlite")
+        assert "under [server-testing]" in message
+
+    def test_lookup_does_not_need_the_removed_entry(self, xdg_tmp, start, monkeypatch):
+        """aw-core may drop "sqlite"; the user still gets the message."""
+        module = sys.modules[main.__module__]
+        monkeypatch.setattr(module, "get_storage_methods", lambda: {"peewee": object})
+        assert 'storage = "peewee"' in start("--storage", "sqlite")

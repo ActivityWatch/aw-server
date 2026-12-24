@@ -1,6 +1,8 @@
 import json
 import math
 import re
+import select
+import socket
 import traceback
 from functools import wraps
 from threading import Lock
@@ -25,7 +27,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from . import logger
 from .api import ImportRollbackError, ServerAPI
 from .csv_export import content_disposition
-from .exceptions import BadRequest, Unauthorized
+from .exceptions import BadRequest, QueryAbandoned
 from .extension_cors import _matches_configured_origin
 from .surrogates import repair_surrogates
 
@@ -168,6 +170,19 @@ def _parse_event(data) -> Event:
     """Construct an Event from client JSON, raising BadRequest on malformed input."""
     if not isinstance(data, dict):
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
+    timestamp = data.get("timestamp")
+    if timestamp is not None and not isinstance(timestamp, str):
+        raise BadRequest("InvalidEvent", "Event timestamp must be a string or null")
+    event_id = data.get("id")
+    if event_id is not None:
+        # bool subclasses int and floats are silently coerced by Peewee, so
+        # require a real integer before checking the SQLite int64 range.
+        if isinstance(event_id, bool) or not isinstance(event_id, int):
+            raise BadRequest("InvalidEvent", "Event id must be an integer or null")
+        if not -(2**63) <= event_id <= 2**63 - 1:
+            raise BadRequest(
+                "InvalidEvent", "Event id is outside the SQLite int64 range"
+            )
     try:
         _validate_event_data(data.get("data"))
         return Event(**repair_surrogates(data))
@@ -268,14 +283,11 @@ class BucketResource(Resource):
         return {}, 200
 
     @copy_doc(ServerAPI.delete_bucket)
-    @api.param("force", "Needs to be =1 to delete a bucket it non-testing mode")
+    @api.param(
+        "force",
+        "Ignored. Accepted for compatibility with clients that still send ?force=1",
+    )
     def delete(self, bucket_id):
-        args = request.args
-        if not current_app.api.testing:
-            if "force" not in args or args["force"] != "1":
-                msg = "Deleting buckets is only permitted if aw-server is running in testing mode or if ?force=1"
-                raise Unauthorized("DeleteBucketUnauthorized", msg)
-
         current_app.api.delete_bucket(bucket_id)
         return {}, 200
 
@@ -324,7 +336,10 @@ class EventsResource(Resource):
         else:
             raise BadRequest("Invalid POST data", "")
 
-        events = current_app.api.create_events(bucket_id, events)
+        try:
+            events = current_app.api.create_events(bucket_id, events)
+        except ValueError as e:
+            raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         return [e.to_json_dict() for e in events], 200
 
 
@@ -433,12 +448,33 @@ class HeartbeatResource(Resource):
             return {"message": "Server busy, try again later"}, 503
         try:
             event = current_app.api.heartbeat(bucket_id, heartbeat, pulsetime)
+        except ValueError as e:
+            raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         finally:
             self.lock.release()
         return event.to_json_dict(), 200
 
 
 # QUERY
+
+
+def _client_disconnected(environ) -> bool:
+    """Whether the client closed the connection this request came in on.
+
+    The request body has been read by now, so a readable socket without data
+    means the client hung up. Answers False whenever that can't be determined
+    (e.g. under another WSGI server), so the request just runs to completion.
+    """
+    sock = environ.get("werkzeug.socket")
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+    except ConnectionError:
+        return True
+    except (OSError, ValueError):  # e.g. a descriptor too large for select
+        return False
 
 
 @api.route("/0/query/")
@@ -461,9 +497,16 @@ class QueryResource(Resource):
             cache = False
         try:
             result = current_app.api.query2(
-                name, query["query"], query["timeperiods"], cache
+                name,
+                query["query"],
+                query["timeperiods"],
+                cache,
+                is_abandoned=lambda: _client_disconnected(request.environ),
             )
             return jsonify(result)
+        except QueryAbandoned as e:
+            logger.info(f"Query stopped, the client disconnected: {e}")
+            return {"message": "Client disconnected"}, 499  # nobody reads this
         except QueryException as qe:
             traceback.print_exc()
             return {"type": type(qe).__name__, "message": str(qe)}, 400

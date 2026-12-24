@@ -1,0 +1,158 @@
+"""Rules saved under Settings -> Privacy must hold for everything that is stored."""
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from aw_core.models import Event
+from aw_datastore import get_storage_methods
+from aw_server.exceptions import BadRequest
+from aw_server.privacy_filter import PrivacyFilter
+from aw_server.server import AWFlask
+
+BUCKET = "aw-watcher-window_pc"
+NOW = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+DROP = {
+    "enabled": True,
+    "bucket_prefix": "aw-watcher-window",
+    "field": "title",
+    "pattern": "(?i)private browsing",
+    "action": "drop",
+}
+REDACT = {
+    "enabled": True,
+    "bucket_prefix": "aw-watcher-window",
+    "field": "title",
+    "pattern": "(?i)banking",
+    "action": "redact",
+    "replacement": "REDACTED",
+}
+TITLES = ["a.py", "News - Private Browsing", "My Banking 1234", "b.py"]
+KEPT = ["a.py", "REDACTED", "b.py"]
+
+
+def _event(title, seconds=0):
+    return Event(
+        timestamp=NOW + timedelta(seconds=seconds),
+        duration=1,
+        data={"app": "x", "title": title},
+    )
+
+
+def _create_bucket(api, bucket_id=BUCKET):
+    api.create_bucket(bucket_id, "currentwindow", "test", "pc")
+
+
+def _titles(api, bucket_id=BUCKET):
+    return [e["data"]["title"] for e in api.get_events(bucket_id)][::-1]
+
+
+def test_heartbeats(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP, REDACT])
+    for i, title in enumerate(TITLES):
+        # Two each, so that the redacted ones have to merge
+        for seconds in (0, 2):
+            isolated_api.heartbeat(BUCKET, _event(title, 60 * i + seconds), 10)
+    assert _titles(isolated_api) == KEPT
+
+
+def test_insert(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP, REDACT])
+    isolated_api.create_events(
+        BUCKET, [_event(t, 60 * i) for i, t in enumerate(TITLES)]
+    )
+    assert _titles(isolated_api) == KEPT
+    assert isolated_api.create_events(BUCKET, [_event(TITLES[1], 600)]) == []
+    assert _titles(isolated_api) == KEPT
+
+
+def test_import(isolated_api):
+    isolated_api.set_setting("privacy_filters", [DROP, REDACT])
+    bucket = {
+        "id": BUCKET,
+        "type": "currentwindow",
+        "client": "test",
+        "hostname": "pc",
+        "created": NOW.isoformat(),
+        "events": [_event(t, 60 * i).to_json_dict() for i, t in enumerate(TITLES)],
+    }
+    isolated_api.import_all({BUCKET: bucket})
+    assert _titles(isolated_api) == KEPT
+
+
+def test_only_buckets_with_the_prefix(isolated_api):
+    _create_bucket(isolated_api, "other")
+    isolated_api.set_setting("privacy_filters", [DROP])
+    isolated_api.create_events("other", [_event(TITLES[1])])
+    assert _titles(isolated_api, "other") == [TITLES[1]]
+
+
+def test_removing_the_rules_stops_filtering(isolated_api):
+    _create_bucket(isolated_api)
+    for value in ([], None, [{**DROP, "enabled": False}]):
+        isolated_api.set_setting("privacy_filters", [DROP])
+        isolated_api.set_setting("privacy_filters", value)
+        assert isolated_api.create_events(BUCKET, [_event(TITLES[1])])
+
+
+def test_nested_field_and_original_unchanged():
+    rule = {**REDACT, "field": "tab.title"}
+    event = Event(timestamp=NOW, data={"tab": {"title": "Banking"}, "title": "Banking"})
+    filtered = PrivacyFilter([rule], strict=True).apply(BUCKET, event)
+    assert filtered.data == {"tab": {"title": "REDACTED"}, "title": "Banking"}
+    assert event.data["tab"]["title"] == "Banking"
+    for data in ({}, {"tab": "Banking"}, {"tab": {"title": 1}}):
+        event = Event(timestamp=NOW, data=data)
+        assert PrivacyFilter([rule], strict=True).apply(BUCKET, event) == event
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {},
+        ["x"],
+        [{**DROP, "pattern": "("}],
+        [{**DROP, "field": None}],
+        [{**DROP, "action": "hide"}],
+        [{**DROP, "enabled": "yes"}],
+        [{**DROP, "bucket_prefix": 1}],
+        [{**REDACT, "replacement": ""}],
+    ],
+)
+def test_unusable_rules_are_refused(isolated_api, rules):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    with pytest.raises(BadRequest):
+        isolated_api.set_setting("privacy_filters", rules)
+    # The rules from before stay saved and in force
+    assert isolated_api.get_setting("privacy_filters") == [DROP]
+    assert isolated_api.create_events(BUCKET, [_event(TITLES[1])]) == []
+
+
+def test_saved_rules_apply_after_a_restart(tmp_path, monkeypatch, caplog):
+    """One that can't be used (older versions saved any) must not disable the rest."""
+    monkeypatch.setattr("aw_server.settings.get_config_dir", lambda _: str(tmp_path))
+    monkeypatch.delenv("AW_PROFILE", raising=False)
+    (tmp_path / "settings-testing.json").write_text(
+        json.dumps({"privacy_filters": [{**DROP, "pattern": "("}, DROP, REDACT]})
+    )
+    app = AWFlask(
+        "127.0.0.1", testing=True, storage_method=get_storage_methods()["memory"]
+    )
+    assert "rule 1" in caplog.text
+    client = app.test_client()
+    url = f"/api/0/buckets/{BUCKET}"
+    bucket = {"type": "currentwindow", "client": "test", "hostname": "pc"}
+    assert client.post(url, json=bucket).status_code == 200
+    for i, title in enumerate(TITLES):
+        event = json.loads(_event(title, 60 * i).to_json_str())
+        r = client.post(f"{url}/heartbeat?pulsetime=10", json=event)
+        assert r.status_code == 200 and Event(**r.json)
+    assert [e["data"]["title"] for e in client.get(f"{url}/events").json][::-1] == KEPT
+
+    bad = client.post(
+        "/api/0/settings/privacy_filters", json=[{**DROP, "pattern": "("}]
+    )
+    assert bad.status_code == 400 and "invalid regex" in bad.json["message"]

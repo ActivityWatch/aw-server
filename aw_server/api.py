@@ -28,6 +28,8 @@ from aw_transform import heartbeat_merge
 from .__about__ import __version__
 from .csv_export import events_to_csv
 from .exceptions import BadRequest, NotFound
+from .privacy_filter import SETTING_KEY as PRIVACY_FILTERS_KEY
+from .privacy_filter import PrivacyFilter
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
 from .settings import Settings
@@ -175,6 +177,7 @@ class ServerAPI:
     ) -> None:
         self.db = db
         self.settings = Settings(testing)
+        self.privacy_filter = PrivacyFilter(self.settings.get(PRIVACY_FILTERS_KEY))
         self.testing = testing
         self.profile = profile_from_env(testing=testing)
         self.last_event = {}  # type: dict
@@ -520,7 +523,12 @@ class ServerAPI:
         Always returns a list of inserted events (matching aw-server-rust behavior).
         For single events, the returned event includes the server-assigned ID.
         For bulk inserts, returns empty list (events may not have IDs without a response-SQL roundtrip).
+        Events dropped by the user's privacy filters are neither stored nor returned.
         """
+        filtered = [self.privacy_filter.apply(bucket_id, e) for e in events]
+        events = [e for e in filtered if e is not None]
+        if not events:
+            return []
         affected = [event_range(e) for e in events]
         # An event with an ID replaces the stored one, whose range changes too
         for e in events:
@@ -618,7 +626,15 @@ class ServerAPI:
            - Example: aw-watcher-afk
 
         Inspired by: https://wakatime.com/developers#heartbeats
+
+        A heartbeat dropped by the user's privacy filters is returned as it came,
+        and not stored.
         """
+        filtered = self.privacy_filter.apply(bucket_id, heartbeat)
+        if filtered is None:
+            return heartbeat
+        heartbeat = filtered
+
         logger.debug(
             "Received heartbeat in bucket '%s'\n\ttimestamp: %s, duration: %s, pulsetime: %s\n\tdata: %s",
             bucket_id,
@@ -759,7 +775,18 @@ class ServerAPI:
         """Get a setting"""
         return self.settings.get(key, None)
 
+    # Serialized with event writes: once saving a privacy filter has returned,
+    # nothing is stored without it.
+    @_serialized
     def set_setting(self, key, value):
         """Set a setting"""
+        if key != PRIVACY_FILTERS_KEY:
+            self.settings[key] = value
+            return value
+        try:
+            privacy_filter = PrivacyFilter(value, strict=True)
+        except ValueError as e:
+            raise BadRequest("InvalidPrivacyFilters", str(e)) from e
         self.settings[key] = value
+        self.privacy_filter = privacy_filter
         return value

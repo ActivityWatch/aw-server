@@ -735,3 +735,68 @@ def test_start_logs_bind_failure(monkeypatch, caplog):
         _start(None, "127.0.0.1", 5600)
 
     assert "could not bind to 127.0.0.1:5600" in caplog.text
+
+
+def _strict_json(response):
+    """Parse a response like a strict decoder, which rejects NaN and Infinity."""
+
+    def reject(constant):
+        raise AssertionError(f"{constant} is not valid JSON")
+
+    assert response.status_code == 200, response.data
+    return json.loads(response.data, parse_constant=reject)
+
+
+def test_stored_nonfinite_numbers_are_served_as_null(app, flask_client):
+    """Older versions stored NaN/Infinity, and imports still can. One such event
+    must not make the whole response invalid (ActivityWatch/aw-server#246)."""
+    bucket_id = "test-nonfinite"
+    base = f"/api/0/buckets/{bucket_id}"
+    ts = "2026-01-01T00:00:00+00:00"
+    data = {"temp": float("nan"), "l": [float("inf"), {"x": -float("inf")}, 1.5]}
+    # A lone surrogate in the same event needs its own repair
+    bad = {"timestamp": ts, "duration": 1, "data": {**data, "title": "\ud800"}}
+    good = {"timestamp": "2026-01-01T00:01:00+00:00", "duration": 1, "data": {"n": 1}}
+    expected = [
+        {"n": 1},
+        {"temp": None, "l": [None, {"x": None}, 1.5], "title": "\ufffd"},
+    ]
+    bucket = {
+        "id": bucket_id,
+        "type": "test",
+        "client": "test",
+        "hostname": "test",
+        "created": ts,
+        "events": [bad, good],
+    }
+    # Not json=, which would send null: the test client uses the app's encoder
+    r = flask_client.post(
+        "/api/0/import",
+        data=json.dumps({"buckets": {bucket_id: bucket}}),
+        content_type="application/json",
+    )
+    assert r.status_code == 200, r.data
+    try:
+        events = _strict_json(flask_client.get(f"{base}/events"))
+        assert [e["data"] for e in events] == expected
+
+        one = _strict_json(flask_client.get(f"{base}/events/{events[1]['id']}"))
+        assert one["data"] == expected[1]
+
+        for path in ("/api/0/export", f"{base}/export"):
+            exported = _strict_json(flask_client.get(path))["buckets"][bucket_id]
+            by_time = sorted(exported["events"], key=lambda e: e["timestamp"])
+            assert [e["data"] for e in by_time] == expected[::-1]
+
+        query = {
+            "timeperiods": ["2026-01-01T00:00:00+00:00/2026-01-02T00:00:00+00:00"],
+            "query": [f'RETURN = query_bucket("{bucket_id}");'],
+        }
+        (result,) = _strict_json(flask_client.post("/api/0/query/", json=query))
+        assert [e["data"] for e in result] == expected
+
+        # Serving must not change what is stored
+        stored = app.api.db[bucket_id].get(-1)[1].data["temp"]
+        assert stored != stored
+    finally:
+        flask_client.delete(base)

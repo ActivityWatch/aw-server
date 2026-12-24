@@ -9,6 +9,7 @@ including characters outside the BMP, is unchanged.
 """
 
 import json
+import math
 from typing import Any
 
 
@@ -54,11 +55,28 @@ def may_hold_surrogate(dumped: str) -> bool:
         return True
 
 
+def null_nonfinite(obj: Any) -> Any:
+    """Copy ``obj`` with NaN and Infinity, which JSON cannot express, as None."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    if isinstance(obj, dict):
+        return {key: null_nonfinite(value) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [null_nonfinite(value) for value in obj]
+    return obj
+
+
 class SurrogateSafeJSONEncoder(json.JSONEncoder):
-    """JSON encoder for flask_restx (``RESTX_JSON``) that never emits a lone surrogate."""
+    """JSON encoder for flask_restx (``RESTX_JSON``) that never emits a lone
+    surrogate, nor NaN or Infinity (ActivityWatch/aw-server#246)."""
 
     def encode(self, o: Any) -> str:
-        dumped = super().encode(o)
+        self.allow_nan = False
+        try:
+            dumped = super().encode(o)
+        except ValueError:  # NaN or Infinity
+            o = null_nonfinite(o)
+            dumped = super().encode(o)
         if not may_hold_surrogate(dumped):
             return dumped
         return super().encode(repair_surrogates(o))

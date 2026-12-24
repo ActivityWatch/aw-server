@@ -50,13 +50,13 @@ def validate_profile(profile: str) -> str:
 
 
 def resolve_profile(profile: Optional[str], testing: bool) -> str:
-    """Resolve the effective profile from the CLI flags.
+    """Resolve the effective profile from CLI flags, falling back to ``AW_PROFILE``.
 
     ``--testing`` is an alias for ``--profile testing``; passing both is only
     an error if they disagree.
     """
     if profile is None:
-        return TESTING_PROFILE if testing else DEFAULT_PROFILE
+        return TESTING_PROFILE if testing else profile_from_env()
 
     profile = validate_profile(profile)
     if testing and profile != TESTING_PROFILE:

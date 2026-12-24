@@ -58,6 +58,29 @@ def test_heartbeat_bad_pulsetime(flask_client, bucket):
     )
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("route", ["events", "batch", "heartbeat?pulsetime=1"])
+def test_nonfinite_event_data_rejected_before_write(flask_client, bucket, value, route):
+    base = f"/api/0/buckets/{bucket}"
+    valid = {"timestamp": TS, "duration": 0, "data": {"temp": 1.5}}
+    invalid = dict(valid, data={"readings": [{"temp": value}]})
+    if route == "batch":
+        response = flask_client.post(f"{base}/events", json=[valid, invalid])
+    else:
+        response = flask_client.post(f"{base}/{route}", json=invalid)
+
+    assert_bad_request(response, "data")
+    assert flask_client.get(f"{base}/events").json == []
+
+
+def test_finite_event_data_round_trip(flask_client, bucket):
+    url = f"/api/0/buckets/{bucket}/events"
+    data = {"readings": [1.25, -3, None, "NaN", "Infinity", True]}
+    event = {"timestamp": TS, "duration": 0, "data": data}
+    assert flask_client.post(url, json=event).status_code == 200
+    assert flask_client.get(url).json[0]["data"] == data
+
+
 BAD_EVENTS = [
     ({"timestamp": "not-a-date", "duration": 0, "data": {}}, "not-a-date"),
     ({"timestamp": TS, "duration": "abc", "data": {}}, "duration"),

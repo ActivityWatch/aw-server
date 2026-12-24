@@ -97,14 +97,15 @@ def test_stream_export_matches_eager_export_and_is_lazy(isolated_api, monkeypatc
     assert json.loads("".join(api.stream_export())) == expected
 
 
-def test_export_of_a_range_cuts_events_like_get_events(isolated_api):
+def test_export_of_a_range_has_the_events_of_get_events(isolated_api):
     api = isolated_api
     setup_bucket(api)
     start = START + timedelta(milliseconds=250)
     end = START + timedelta(milliseconds=750)
     events = api.get_events("test", start=start, end=end)
-    if api.db.storage_strategy.sid == "peewee":
-        assert [event["duration"] for event in events] == [0.5]
+    # Only peewee cuts, the other two return the whole event
+    cuts = api.db.storage_strategy.sid == "peewee"
+    assert [event["duration"] for event in events] == [0.5 if cuts else 1]
     for bucket_id in (None, "test"):
         exported = json.loads("".join(api.stream_export(bucket_id, start, end)))
         assert exported["buckets"]["test"]["events"] == [

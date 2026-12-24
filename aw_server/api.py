@@ -251,8 +251,9 @@ class ServerAPI:
     ) -> Iterator[str]:
         """Stream one bucket, or all of them, as JSON.
 
-        With `start` or `end`, only the events overlapping that range are
-        included, cut to it like `get_events` does.
+        With `start` or `end`, the events are those `get_events` returns for that
+        range: the ones overlapping it, which only the peewee storage (the
+        default) also cuts to it.
         """
 
         # Validate before returning the generator so a missing bucket is a 404,

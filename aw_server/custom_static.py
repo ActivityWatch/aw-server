@@ -27,6 +27,7 @@ from flask import (
     jsonify,
     send_from_directory,
 )
+from markupsafe import escape
 
 
 def get_custom_static_blueprint(custom_static_directories):

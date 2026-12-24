@@ -123,7 +123,7 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
             dumped = super().dumps(obj, **kwargs)
         if not may_hold_surrogate(dumped):
             return dumped
-        return super().dumps(repair_surrogates(obj), **kwargs)
+        return super().dumps(repair_surrogates(obj, rename_collisions=True), **kwargs)
 
 
 @root.route("/")

@@ -7,7 +7,7 @@ U+FFFD on write and when serving events that were stored before this fix.
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from aw_core.models import Event
@@ -154,6 +154,46 @@ def test_heartbeat_after_stored_colliding_keys_starts_new_event(
     r = _post_raw(flask_client, f"/api/0/buckets/{bucket}/heartbeat?pulsetime=10", body)
     assert r.status_code == 200, r.data
     assert app.api.db[bucket].get_eventcount() == 2
+
+
+@pytest.mark.parametrize("isolated_api", ["peewee"], indirect=True)
+def test_stored_colliding_keys_can_still_be_read(
+    app, flask_client, isolated_api, monkeypatch
+):
+    # Stored by an older release: two field names that repair to the same one.
+    monkeypatch.setattr(app, "api", isolated_api)
+    isolated_api.create_bucket(BUCKET, "test", "currentwindow", "test")
+    ts = datetime(2026, 12, 1, 13, tzinfo=timezone.utc)
+    odd = {"a\ud83d": 1, f"a{REPLACEMENT}": 2, f"a{REPLACEMENT} (2)": 3}
+    isolated_api.db[BUCKET].insert(
+        [
+            Event(timestamp=ts, duration=1, data={"nested": [odd]}),
+            Event(timestamp=ts + timedelta(seconds=5), duration=1, data={"t": "ok"}),
+        ]
+    )
+    # No value is lost, and a name that needed no repair keeps its value
+    shown = {f"a{REPLACEMENT}": 2, f"a{REPLACEMENT} (2)": 3, f"a{REPLACEMENT} (3)": 1}
+
+    def check(events):
+        assert [e["data"] for e in events] == [{"t": "ok"}, {"nested": [shown]}]
+
+    base = f"/api/0/buckets/{BUCKET}"
+    r = flask_client.get(f"{base}/events")
+    assert r.status_code == 200, r.data
+    check(json.loads(r.data))
+    for path in (f"{base}/export", "/api/0/export"):
+        r = flask_client.get(path)
+        assert r.status_code == 200, r.data
+        check(json.loads(r.data)["buckets"][BUCKET]["events"])
+    r = flask_client.post(
+        "/api/0/query/",
+        json={
+            "timeperiods": ["2026-12-01T00:00:00+00:00/2026-12-02T00:00:00+00:00"],
+            "query": [f'RETURN = query_bucket("{BUCKET}");'],
+        },
+    )
+    assert r.status_code == 200, r.data
+    check(json.loads(r.data)[0])
 
 
 def test_query_result_is_served_strict(app, flask_client, bucket):
@@ -318,7 +358,7 @@ def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
 def test_valid_non_bmp_skips_repair_fast_path(app, monkeypatch):
     from aw_server import surrogates
 
-    def fail_if_called(_obj):
+    def fail_if_called(*_args, **_kwargs):
         raise AssertionError("repair_surrogates must not run on valid non-BMP text")
 
     monkeypatch.setattr(surrogates, "repair_surrogates", fail_if_called)

@@ -48,7 +48,8 @@ class Settings:
             self.data = {}
             return
         try:
-            with open(self.config_file, encoding="utf-8") as f:
+            # utf-8-sig: some Windows editors put a byte order mark in front.
+            with open(self.config_file, encoding="utf-8-sig") as f:
                 data = json.load(f)
         except ValueError as e:
             # Covers json.JSONDecodeError and UnicodeDecodeError.
@@ -61,11 +62,14 @@ class Settings:
 
     def _move_aside(self, reason: str):
         """Keep an unreadable settings file for inspection and start empty."""
-        timestamp = time.strftime("%Y%m%d-%H%M%S")
-        backup = self.config_file.with_name(
-            f"{self.config_file.name}.corrupt-{timestamp}"
-        )
-        os.replace(self.config_file, backup)
+        # Behind a managed-config symlink, move the file it points to and keep the link.
+        path = self.config_file.resolve()
+        name = f"{path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+        backup, n = path.with_name(name), 0
+        while backup.exists():  # never overwrite an earlier one
+            n += 1
+            backup = path.with_name(f"{name}-{n}")
+        os.replace(path, backup)
         logger.error(
             f"Could not read settings file {self.config_file} ({reason}). "
             f"Moved it to {backup} and started with empty settings."

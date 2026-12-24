@@ -1,7 +1,8 @@
 import logging
 import os
+import sys
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import aw_datastore
 import flask.json.provider
@@ -18,6 +19,7 @@ from flask_cors import CORS
 from . import auth, extension_cors, rest
 from .api import DEFAULT_QUERY_MAX_EVENTS, ServerAPI
 from .custom_static import get_custom_static_blueprint
+from .surrogates import SurrogateSafeJSONEncoder, may_hold_surrogate, repair_surrogates
 from .log import FlaskLogHandler
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,8 @@ class AWFlask(Flask):
             static_url_path=static_url_path,
         )
         self.config["HOST"] = host  # needed for host-header check
+        # flask_restx resources serialize with stdlib json, not the provider above
+        self.config["RESTX_JSON"] = {"cls": SurrogateSafeJSONEncoder}
         with self.app_context():
             _config_cors(cors_origins, testing)
             auth.register(self, api_key or None)
@@ -104,6 +108,12 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
         except TypeError:
             pass
         return super().default(obj)
+
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
+        dumped = super().dumps(obj, **kwargs)
+        if not may_hold_surrogate(dumped):
+            return dumped
+        return super().dumps(repair_surrogates(obj), **kwargs)
 
 
 @root.route("/")
@@ -184,6 +194,26 @@ def _start(
             use_reloader=False,
             threaded=True,
         )
+    except SystemExit as e:
+        # werkzeug handles bind failures itself: it prints the error to stderr
+        # and calls sys.exit(1). aw-qt spawns modules without a console, so that
+        # message is lost; log the likely cause before the process exits.
+        if e.code not in (None, 0):
+            logger.error(
+                f"Server failed to start: could not bind to {host}:{port}. "
+                "The port may be in use by another program, or blocked by the "
+                "operating system."
+            )
+            if sys.platform == "win32":
+                logger.error(
+                    "On Windows this is often caused by Hyper-V/WSL reserving a "
+                    "range of ports. Check with `netsh interface ipv4 show "
+                    "excludedportrange protocol=tcp`. To reserve the port for "
+                    f"ActivityWatch, run `net stop winnat`, `netsh interface ipv4 "
+                    f"add excludedportrange protocol=tcp startport={port} "
+                    "numberofports=1`, then `net start winnat` as administrator."
+                )
+        raise
     except OSError as e:
         logger.exception(e)
         raise e

@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import logging
 import random
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -11,6 +12,7 @@ from aw_core.models import Event
 from werkzeug.http import parse_options_header
 
 from aw_server.exceptions import NotFound
+from aw_server.server import _start
 
 
 @pytest.fixture()
@@ -324,6 +326,18 @@ def test_create_bucket_keeps_created_and_data(flask_client):
         assert r.status_code == 400
     finally:
         flask_client.delete(f"/api/0/buckets/{bucket_id}")
+
+
+def test_create_bucket_uses_utc_for_created_timestamp(isolated_api, monkeypatch):
+    api = isolated_api
+    create_bucket = Mock(wraps=api.db.create_bucket)
+    monkeypatch.setattr(api.db, "create_bucket", create_bucket)
+
+    assert api.create_bucket("test-utc", "test", "test", "test")
+
+    created = create_bucket.call_args.kwargs["created"]
+    assert created.tzinfo is not None
+    assert created.utcoffset() == timedelta(0)
 
 
 @pytest.mark.parametrize("n_inserted", [1, 2])
@@ -702,3 +716,22 @@ def test_bucket_check_does_not_mask_operation_errors(isolated_api, monkeypatch):
     monkeypatch.setattr(api.db["test"], "get", Mock(side_effect=KeyError("event data")))
     with pytest.raises(KeyError, match="event data"):
         api.get_events("test")
+
+
+def test_start_logs_bind_failure(monkeypatch, caplog):
+    """A failed bind must be explained in the log, not just printed to stderr."""
+
+    class FailingApp:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, *args, **kwargs):
+            raise SystemExit(1)
+
+    monkeypatch.setattr("aw_server.server.AWFlask", FailingApp)
+    caplog.set_level(logging.ERROR)
+
+    with pytest.raises(SystemExit):
+        _start(None, "127.0.0.1", 5600)
+
+    assert "could not bind to 127.0.0.1:5600" in caplog.text

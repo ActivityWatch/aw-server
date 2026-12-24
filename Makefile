@@ -24,7 +24,7 @@ test:
 	@# Note that extensive integration tests are also run in the bundle repo,
 	@# for both aw-server and aw-server-rust, but without code coverage.
 	python -c 'import aw_server'
-	python -m pytest tests/test_server.py tests/test_profile.py tests/test_profile_config.py tests/test_query_cache.py tests/test_import.py tests/test_host_header.py tests/test_database_concurrency.py tests/test_settings.py tests/test_csv_export.py tests/test_performance.py
+	python -m pytest tests/test_server.py tests/test_profile.py tests/test_profile_config.py tests/test_query_cache.py tests/test_import.py tests/test_host_header.py tests/test_database_concurrency.py tests/test_settings.py tests/test_csv_export.py tests/test_performance.py tests/test_surrogate_sync.py tests/test_version.py
 
 typecheck:
 	python -m mypy aw_server tests --ignore-missing-imports
@@ -48,7 +48,10 @@ format:
 bump-version:
 	@# make sure to pull tags in parent repo before running this
 	poetry run python -m aw_server.__about__
-	VERSION=$$(grep -oP '__version__ = "v\K[^"]+' aw_server/__about__.py | head -n1); echo $$VERSION; poetry version $$VERSION
+	@# Research Edition bundle tags (e.g. v0.14.0b5-research) are not PEP 440:
+	@# drop the edition token, which only belongs in the bundle's artifact
+	@# filenames (package-deb.sh does the same). Leave -rc1/-post1 etc. alone.
+	VERSION=$$(grep -oP '__version__ = "v\K[^"]+' aw_server/__about__.py | head -n1 | sed 's/-research//'); echo $$VERSION; poetry version $$VERSION
 
 clean:
 	rm -rf build dist

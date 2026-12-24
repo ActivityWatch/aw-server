@@ -1,50 +1,42 @@
-"""The server must listen at once, also where looking up a host name takes long."""
-
 import http.client
 import json
 import socket
-import time
+from queue import Queue
 from threading import Thread
 
 import pytest
 from aw_datastore import get_storage_methods
+from werkzeug.serving import BaseWSGIServer
 
-from aw_server import server
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from aw_server.server import _start
 
 
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
-def test_start_does_not_wait_for_a_name_lookup(monkeypatch, host):
+def test_start_asks_for_no_name(monkeypatch, host):
+    """Nothing uses the name, and macOS can take 35 seconds to answer."""
     asked = []
+    monkeypatch.setattr(socket, "getfqdn", lambda name="": asked.append(name) or name)
 
-    def slow_lookup(name=""):
-        # On a Mac whose DNS doesn't answer, this takes 35 seconds.
-        asked.append(name)
-        time.sleep(10)
-        return name
+    # Hand over the server that _start creates, to learn its port and to stop it.
+    servers: "Queue[BaseWSGIServer]" = Queue()
+    serve_forever = BaseWSGIServer.serve_forever
 
-    monkeypatch.setattr(socket, "getfqdn", slow_lookup)
-    port = free_port()
-    Thread(
-        target=server._start,
-        args=(get_storage_methods()["memory"], host, port, True),
-        daemon=True,
-    ).start()
+    def hand_over_and_serve(server, *args, **kwargs):
+        servers.put(server)
+        serve_forever(server, *args, **kwargs)
 
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            connection = http.client.HTTPConnection(host, port, timeout=5)
-            connection.request("GET", "/api/0/info")
-            info = json.loads(connection.getresponse().read())
-            break
-        except ConnectionRefusedError:
-            assert time.monotonic() < deadline, "the server doesn't listen yet"
-            time.sleep(0.05)
-    assert info["testing"] is True
+    monkeypatch.setattr(BaseWSGIServer, "serve_forever", hand_over_and_serve)
+    memory = get_storage_methods()["memory"]
+    thread = Thread(target=_start, args=(memory, host, 0, True), daemon=True)
+    thread.start()
+    server = servers.get(timeout=5)
+    connection = http.client.HTTPConnection(host, server.server_port, timeout=5)
+    try:
+        connection.request("GET", "/api/0/info")
+        assert json.loads(connection.getresponse().read())["testing"] is True
+    finally:
+        connection.close()
+        server.shutdown()  # serve_forever closes the socket when it ends
+        thread.join(timeout=5)
+    assert not thread.is_alive()
     assert asked == []

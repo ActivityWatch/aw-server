@@ -156,3 +156,21 @@ def test_saved_rules_apply_after_a_restart(tmp_path, monkeypatch, caplog):
         "/api/0/settings/privacy_filters", json=[{**DROP, "pattern": "("}]
     )
     assert bad.status_code == 400 and "invalid regex" in bad.json["message"]
+
+
+def test_rules_survive_a_damaged_settings_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("aw_server.settings.get_config_dir", lambda _: str(tmp_path))
+    monkeypatch.delenv("AW_PROFILE", raising=False)
+
+    def start():
+        memory = get_storage_methods()["memory"]
+        return AWFlask("127.0.0.1", testing=True, storage_method=memory).api
+
+    start().set_setting("privacy_filters", [DROP])
+    path = tmp_path / "settings-testing.json"
+    path.write_text(path.read_text()[:-5])
+
+    api = start()
+    _create_bucket(api)
+    assert api.get_setting("privacy_filters") == [DROP]
+    assert api.create_events(BUCKET, [_event(TITLES[1])]) == []

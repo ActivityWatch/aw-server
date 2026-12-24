@@ -59,10 +59,17 @@ def null_nonfinite(obj: Any) -> Any:
     """Copy ``obj`` with NaN and Infinity, which JSON cannot express, as None."""
     if isinstance(obj, float) and not math.isfinite(obj):
         return None
+    # Loops, not comprehensions, for the same reason as in repair_surrogates
     if isinstance(obj, dict):
-        return {key: null_nonfinite(value) for key, value in obj.items()}
+        copied = {}
+        for key, value in obj.items():
+            copied[key] = null_nonfinite(value)
+        return copied
     if isinstance(obj, (list, tuple)):
-        return [null_nonfinite(value) for value in obj]
+        copied_list = []
+        for value in obj:
+            copied_list.append(null_nonfinite(value))
+        return copied_list
     return obj
 
 

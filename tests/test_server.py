@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import logging
+import math
 import random
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from werkzeug.http import parse_options_header
 
 from aw_server.exceptions import NotFound
 from aw_server.server import _start
+from aw_server.surrogates import SurrogateSafeJSONEncoder
 
 
 @pytest.fixture()
@@ -797,6 +799,16 @@ def test_stored_nonfinite_numbers_are_served_as_null(app, flask_client):
 
         # Serving must not change what is stored
         stored = app.api.db[bucket_id].get(-1)[1].data["temp"]
-        assert stored != stored
+        assert math.isnan(stored)
     finally:
         flask_client.delete(base)
+
+
+def test_nonfinite_number_beside_deep_nesting_is_served_as_null():
+    # As deep as repair_surrogates accepts on Python before 3.12, where a
+    # comprehension would add a frame per level
+    nested = [float("nan")]
+    for _ in range(600):
+        nested = [nested]
+    dumped = json.dumps(nested, cls=SurrogateSafeJSONEncoder)
+    assert dumped == "[" * 601 + "null" + "]" * 601

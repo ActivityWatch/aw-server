@@ -243,7 +243,18 @@ class ServerAPI:
             exported_buckets[bid] = self.export_bucket(bid)
         return exported_buckets
 
-    def stream_export(self, bucket_id=None):
+    def stream_export(
+        self,
+        bucket_id: Optional[str] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> Iterator[str]:
+        """Stream one bucket, or all of them, as JSON.
+
+        With `start` or `end`, only the events overlapping that range are
+        included, cut to it like `get_events` does.
+        """
+
         # Validate before returning the generator so a missing bucket is a 404,
         # not an exception after the HTTP response has started.
         if bucket_id is not None:
@@ -259,6 +270,12 @@ class ServerAPI:
         except ValueError as e:
             raise BadRequest("InvalidExport", str(e)) from e
 
+        def events_of(bid: str) -> Iterator[Event]:
+            if start is None and end is None:
+                yield from self.db[bid].iter_events()
+            else:
+                yield from self.db[bid].get(-1, start, end)
+
         def generate():
             yield '{"buckets":{'
             for index, (bid, metadata) in enumerate(buckets.items()):
@@ -268,7 +285,7 @@ class ServerAPI:
                 yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
                     :-1
                 ] + ',"events":['
-                with closing(self.db[bid].iter_events()) as events:
+                with closing(events_of(bid)) as events:
                     for event_index, event in enumerate(events):
                         if event_index:
                             yield ","

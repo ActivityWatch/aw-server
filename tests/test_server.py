@@ -605,6 +605,42 @@ def test_export_attachment_filename(flask_client, bucket_id, safe_id, format):
         assert deleted.status_code == 200
 
 
+def test_json_export_of_a_range(flask_client, bucket):
+    events = [
+        {"timestamp": timestamp, "duration": duration, "data": {"app": app}}
+        for timestamp, duration, app in [
+            ("2026-10-05T23:00:00+00:00", 7200, "over midnight"),
+            ("2026-10-06T12:00:00+00:00", 60, "noon"),
+            ("2026-10-07T01:00:00+00:00", 60, "next day"),
+        ]
+    ]
+    r = flask_client.post(f"/api/0/buckets/{bucket}/events", json=events)
+    assert r.status_code == 200
+
+    start, end = "2026-10-06T00:00:00Z", "2026-10-07T00:00:00Z"
+    for args, apps in [
+        ({}, ["next day", "noon", "over midnight"]),
+        ({"start": start}, ["next day", "noon", "over midnight"]),
+        ({"end": end}, ["noon", "over midnight"]),
+        ({"start": start, "end": end}, ["noon", "over midnight"]),
+        ({"start": end}, ["next day"]),
+    ]:
+        same = flask_client.get(f"/api/0/buckets/{bucket}/events", query_string=args)
+        expected = [{**event, "id": None} for event in same.json]
+        assert [event["data"]["app"] for event in expected] == apps
+        for route in (f"/api/0/buckets/{bucket}/export", "/api/0/export"):
+            r = flask_client.get(route, query_string=args)
+            assert r.status_code == 200
+            exported = r.json["buckets"][bucket]["events"]
+            assert [{**event, "id": None} for event in exported] == expected
+
+    for route in (f"/api/0/buckets/{bucket}/export", "/api/0/export"):
+        assert flask_client.get(f"{route}?start=notadate").status_code == 400
+        assert flask_client.get(f"{route}?end=notadate").status_code == 400
+    r = flask_client.get(f"/api/0/buckets/missing/export?start={start}")
+    assert r.status_code == 404
+
+
 def test_export_all_attachment_filename(flask_client):
     response = flask_client.get("/api/0/export")
     assert response.status_code == 200

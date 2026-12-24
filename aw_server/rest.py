@@ -2,9 +2,10 @@ import json
 import math
 import re
 import traceback
+from datetime import datetime
 from functools import wraps
 from threading import Lock
-from typing import Callable, Dict, Optional, TypeVar
+from typing import Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 import iso8601
@@ -459,13 +460,29 @@ class QueryResource(Resource):
 # EXPORT AND IMPORT
 
 
+def _export_range() -> Tuple[Optional[datetime], Optional[datetime]]:
+    """The `start` and `end` of an export request, None where not given."""
+    args = request.args
+    try:
+        start = iso8601.parse_date(args["start"]) if "start" in args else None
+        end = iso8601.parse_date(args["end"]) if "end" in args else None
+    except iso8601.ParseError as e:
+        raise BadRequest("InvalidParameter", str(e))
+    return start, end
+
+
 @api.route("/0/export")
 class ExportAllResource(Resource):
     @api.doc(model=buckets_export)
+    @api.param("start", "Start date of events")
+    @api.param("end", "End date of events")
     @copy_doc(ServerAPI.export_all)
     def get(self):
+        start, end = _export_range()
         response = Response(
-            stream_with_context(current_app.api.stream_export()),
+            stream_with_context(
+                current_app.api.stream_export(start=start, end=end),
+            ),
             mimetype="application/json",
         )
         filename = "aw-buckets-export.json"
@@ -477,10 +494,13 @@ class ExportAllResource(Resource):
 @api.route("/0/buckets/<string:bucket_id>/export")
 class BucketExportResource(Resource):
     @api.doc(model=buckets_export)
+    @api.param("start", "Start date of events")
+    @api.param("end", "End date of events")
     @copy_doc(ServerAPI.export_bucket)
     def get(self, bucket_id):
+        start, end = _export_range()
         response = Response(
-            stream_with_context(current_app.api.stream_export(bucket_id)),
+            stream_with_context(current_app.api.stream_export(bucket_id, start, end)),
             mimetype="application/json",
         )
         filename = "aw-bucket-export_{}.json".format(bucket_id)
@@ -498,10 +518,9 @@ class BucketExportCsvResource(Resource):
         args = request.args
         try:
             limit = int(args["limit"]) if "limit" in args else -1
-            start = iso8601.parse_date(args["start"]) if "start" in args else None
-            end = iso8601.parse_date(args["end"]) if "end" in args else None
-        except (ValueError, iso8601.ParseError) as e:
+        except ValueError as e:
             raise BadRequest("InvalidParameter", str(e))
+        start, end = _export_range()
         rows = current_app.api.export_bucket_csv(
             bucket_id, limit=limit, start=start, end=end
         )

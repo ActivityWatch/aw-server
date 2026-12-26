@@ -88,6 +88,12 @@ def main():
         logger.error(_sqlite_removed_message(settings.testing, settings.section))
         sys.exit(1)
 
+    if settings.invalid_api_key:
+        logger.warning(
+            "Ignoring non-string api_key: API key authentication is DISABLED. "
+            "Quote the key in the config file to enable it."
+        )
+
     logger.info(f"Using storage method: {settings.storage}")
 
     if settings.testing:
@@ -195,9 +201,10 @@ def parse_settings():
     settings.query_max_events = int(
         config[section].get("query_max_events", DEFAULT_QUERY_MAX_EVENTS)
     )
-    settings.api_key = _coerce_api_key(
-        config[section].get("auth", {}).get("api_key", "")
-    )
+    raw_api_key = config[section].get("auth", {}).get("api_key", "")
+    # Defer the warning until logging is ready; never pass config data to it.
+    settings.invalid_api_key = not isinstance(raw_api_key, str)
+    settings.api_key = _coerce_api_key(raw_api_key)
     settings.profile = profile
     settings.testing = testing
     settings.section = section

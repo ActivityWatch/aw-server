@@ -380,3 +380,60 @@ def test_save_preserves_settings_symlink(config_dir):
     assert path.is_symlink()
     assert json.loads(target.read_text()) == {"locale": "sv"}
     assert sorted(p.name for p in target_dir.iterdir()) == ["settings.json"]
+
+
+@pytest.mark.parametrize("contents", ["", '{"locale": "en"', "null", "[1, 2]"])
+def test_unreadable_settings_file_is_moved_aside(config_dir, contents, caplog):
+    path = _settings_path(config_dir)
+    path.write_text(contents, encoding="utf-8")
+
+    with caplog.at_level(logging.ERROR):
+        settings = Settings(testing=True)
+
+    assert settings.get("") == {}
+    assert not path.exists()
+    backups = list(config_dir.glob(SETTINGS_FILE + ".corrupt-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == contents
+    assert "Could not read settings file" in caplog.text
+
+    settings.set("locale", "en")
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="symlink creation requires Windows privileges"
+)
+def test_unreadable_settings_file_behind_a_symlink_keeps_the_link(config_dir):
+    target_dir = config_dir / "managed"
+    target_dir.mkdir()
+    target = target_dir / "settings.json"
+    target.write_text("{", encoding="utf-8")
+    path = _settings_path(config_dir)
+    path.symlink_to(target)
+
+    settings = Settings(testing=True)
+    assert path.is_symlink()
+    assert [p.read_text() for p in target_dir.glob("settings.json.corrupt-*")] == ["{"]
+
+    settings.set("locale", "sv")
+    assert path.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"locale": "sv"}
+
+
+def test_second_unreadable_file_does_not_overwrite_the_first_backup(
+    config_dir, monkeypatch
+):
+    monkeypatch.setattr("aw_server.settings.time.strftime", lambda _: "20261224-120000")
+    path = _settings_path(config_dir)
+    for contents in ("{", "["):
+        path.write_text(contents, encoding="utf-8")
+        Settings(testing=True)
+    backups = config_dir.glob(SETTINGS_FILE + ".corrupt-*")
+    assert sorted(p.read_text(encoding="utf-8") for p in backups) == ["[", "{"]
+
+
+def test_byte_order_mark_is_not_damage(config_dir):
+    path = _settings_path(config_dir)
+    path.write_text('{"locale": "en"}', encoding="utf-8-sig")
+    assert Settings(testing=True).get("locale") == "en"

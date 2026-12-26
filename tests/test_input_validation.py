@@ -1,5 +1,7 @@
 """Malformed client input must be rejected with 400 and a JSON message, not 500."""
 
+import json
+
 import pytest
 
 BUCKET = "test-input-validation"
@@ -64,10 +66,11 @@ def test_nonfinite_event_data_rejected_before_write(flask_client, bucket, value,
     base = f"/api/0/buckets/{bucket}"
     valid = {"timestamp": TS, "duration": 0, "data": {"temp": 1.5}}
     invalid = dict(valid, data={"readings": [{"temp": value}]})
-    if route == "batch":
-        response = flask_client.post(f"{base}/events", json=[valid, invalid])
-    else:
-        response = flask_client.post(f"{base}/{route}", json=invalid)
+    path, body = ("events", [valid, invalid]) if route == "batch" else (route, invalid)
+    # Not json=, which would send null: the test client uses the app's encoder
+    response = flask_client.post(
+        f"{base}/{path}", data=json.dumps(body), content_type="application/json"
+    )
 
     assert_bad_request(response, "data")
     assert flask_client.get(f"{base}/events").json == []
@@ -130,6 +133,29 @@ def test_create_bucket_missing_fields(flask_client, body, expect):
     )
 
 
+def test_update_bucket_preserves_omitted_fields(flask_client, bucket):
+    url = f"/api/0/buckets/{bucket}"
+    before = flask_client.get(url)
+    assert before.status_code == 200
+
+    update = {"updated": True}
+    response = flask_client.put(url, json={"data": update})
+    assert response.status_code == 200, response.data
+
+    after = flask_client.get(url)
+    assert after.status_code == 200
+    assert after.json["data"] == update
+    for field in ("type", "client", "hostname"):
+        assert after.json[field] == before.json[field]
+
+
+@pytest.mark.parametrize("body", [[], "not an object"])
+def test_update_bucket_rejects_non_object_body(flask_client, bucket, body):
+    assert_bad_request(
+        flask_client.put(f"/api/0/buckets/{bucket}", json=body), "JSON object"
+    )
+
+
 def test_valid_input_still_accepted(flask_client, bucket):
     r = flask_client.post(
         f"/api/0/buckets/{bucket}/events",
@@ -180,3 +206,53 @@ def test_heartbeat_nonfinite_pulsetime(flask_client, bucket, pulsetime, seeded):
     )
     assert followup.status_code == 200
     assert followup.json["duration"] == (2 if seeded else 0)
+
+
+@pytest.mark.parametrize("timestamp", [5, 5.0, True, False, [], {}])
+@pytest.mark.parametrize("batch", [False, True])
+def test_numeric_event_timestamp_rejected_without_storage_mutation(
+    flask_client, bucket, timestamp, batch
+):
+    url = f"/api/0/buckets/{bucket}/events"
+    valid = {"timestamp": TS, "duration": 1, "data": {"control": True}}
+    assert flask_client.post(url, json=valid).status_code == 200
+    before = flask_client.get(url).json
+    invalid = {"timestamp": timestamp, "duration": 0, "data": {}}
+    # A valid event before the bad item must not make a batch partially commit.
+    body = [valid, invalid] if batch else invalid
+    assert_bad_request(flask_client.post(url, json=body), "timestamp")
+    assert flask_client.get(url).json == before
+    assert flask_client.post(url, json=valid).status_code == 200
+    assert len(flask_client.get(url).json) == 2
+
+
+@pytest.mark.parametrize("timestamp", [5, 5.0, True, [], {}])
+def test_numeric_event_timestamp_heartbeat_rejected(flask_client, bucket, timestamp):
+    url = f"/api/0/buckets/{bucket}"
+    # Heartbeats already reject these values through schema validation.
+    response = flask_client.post(
+        f"{url}/heartbeat?pulsetime=1",
+        json={"timestamp": timestamp, "duration": 0, "data": {}},
+    )
+    assert response.status_code == 400
+    assert response.is_json
+    assert "timestamp" in response.json["errors"]
+    assert flask_client.get(f"{url}/events").json == []
+    assert (
+        flask_client.post(
+            f"{url}/heartbeat?pulsetime=1",
+            json={"timestamp": TS, "duration": 0, "data": {}},
+        ).status_code
+        == 200
+    )
+
+
+@pytest.mark.parametrize("body", [{"timestamp": None}, {}])
+def test_numeric_event_timestamp_absent_and_null_compatibility(
+    flask_client, bucket, body
+):
+    url = f"/api/0/buckets/{bucket}/events"
+    r = flask_client.post(url, json={**body, "duration": 0, "data": {}})
+    assert r.status_code == 200, r.data
+    assert isinstance(r.json[0]["timestamp"], str)
+    assert len(flask_client.get(url).json) == 1

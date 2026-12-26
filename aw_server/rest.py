@@ -2,9 +2,10 @@ import json
 import math
 import re
 import traceback
+from datetime import datetime
 from functools import wraps
 from threading import Lock
-from typing import Callable, Dict, Optional, TypeVar
+from typing import Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 import iso8601
@@ -25,7 +26,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from . import logger
 from .api import ImportRollbackError, ServerAPI
 from .csv_export import content_disposition
-from .exceptions import BadRequest, Unauthorized
+from .exceptions import BadRequest
 from .extension_cors import _matches_configured_origin
 from .surrogates import repair_surrogates
 
@@ -168,6 +169,19 @@ def _parse_event(data) -> Event:
     """Construct an Event from client JSON, raising BadRequest on malformed input."""
     if not isinstance(data, dict):
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
+    timestamp = data.get("timestamp")
+    if timestamp is not None and not isinstance(timestamp, str):
+        raise BadRequest("InvalidEvent", "Event timestamp must be a string or null")
+    event_id = data.get("id")
+    if event_id is not None:
+        # bool subclasses int and floats are silently coerced by Peewee, so
+        # require a real integer before checking the SQLite int64 range.
+        if isinstance(event_id, bool) or not isinstance(event_id, int):
+            raise BadRequest("InvalidEvent", "Event id must be an integer or null")
+        if not -(2**63) <= event_id <= 2**63 - 1:
+            raise BadRequest(
+                "InvalidEvent", "Event id is outside the SQLite int64 range"
+            )
     try:
         _validate_event_data(data.get("data"))
         return Event(**repair_surrogates(data))
@@ -257,25 +271,24 @@ class BucketResource(Resource):
     @api.expect(update_bucket)
     @copy_doc(ServerAPI.update_bucket)
     def put(self, bucket_id):
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return {"message": "Request body must be a JSON object"}, 400
         current_app.api.update_bucket(
             bucket_id,
-            event_type=data["type"],
-            client=data["client"],
-            hostname=data["hostname"],
-            data=data["data"],
+            event_type=data.get("type"),
+            client=data.get("client"),
+            hostname=data.get("hostname"),
+            data=data.get("data"),
         )
         return {}, 200
 
     @copy_doc(ServerAPI.delete_bucket)
-    @api.param("force", "Needs to be =1 to delete a bucket it non-testing mode")
+    @api.param(
+        "force",
+        "Ignored. Accepted for compatibility with clients that still send ?force=1",
+    )
     def delete(self, bucket_id):
-        args = request.args
-        if not current_app.api.testing:
-            if "force" not in args or args["force"] != "1":
-                msg = "Deleting buckets is only permitted if aw-server is running in testing mode or if ?force=1"
-                raise Unauthorized("DeleteBucketUnauthorized", msg)
-
         current_app.api.delete_bucket(bucket_id)
         return {}, 200
 
@@ -324,7 +337,10 @@ class EventsResource(Resource):
         else:
             raise BadRequest("Invalid POST data", "")
 
-        events = current_app.api.create_events(bucket_id, events)
+        try:
+            events = current_app.api.create_events(bucket_id, events)
+        except ValueError as e:
+            raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         return [e.to_json_dict() for e in events], 200
 
 
@@ -433,6 +449,8 @@ class HeartbeatResource(Resource):
             return {"message": "Server busy, try again later"}, 503
         try:
             event = current_app.api.heartbeat(bucket_id, heartbeat, pulsetime)
+        except ValueError as e:
+            raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         finally:
             self.lock.release()
         return event.to_json_dict(), 200
@@ -472,13 +490,29 @@ class QueryResource(Resource):
 # EXPORT AND IMPORT
 
 
+def _export_range() -> Tuple[Optional[datetime], Optional[datetime]]:
+    """The `start` and `end` of an export request, None where not given."""
+    args = request.args
+    try:
+        start = iso8601.parse_date(args["start"]) if "start" in args else None
+        end = iso8601.parse_date(args["end"]) if "end" in args else None
+    except iso8601.ParseError as e:
+        raise BadRequest("InvalidParameter", str(e))
+    return start, end
+
+
 @api.route("/0/export")
 class ExportAllResource(Resource):
     @api.doc(model=buckets_export)
+    @api.param("start", "Start date of events")
+    @api.param("end", "End date of events")
     @copy_doc(ServerAPI.export_all)
     def get(self):
+        start, end = _export_range()
         response = Response(
-            stream_with_context(current_app.api.stream_export()),
+            stream_with_context(
+                current_app.api.stream_export(start=start, end=end),
+            ),
             mimetype="application/json",
         )
         filename = "aw-buckets-export.json"
@@ -490,10 +524,13 @@ class ExportAllResource(Resource):
 @api.route("/0/buckets/<string:bucket_id>/export")
 class BucketExportResource(Resource):
     @api.doc(model=buckets_export)
+    @api.param("start", "Start date of events")
+    @api.param("end", "End date of events")
     @copy_doc(ServerAPI.export_bucket)
     def get(self, bucket_id):
+        start, end = _export_range()
         response = Response(
-            stream_with_context(current_app.api.stream_export(bucket_id)),
+            stream_with_context(current_app.api.stream_export(bucket_id, start, end)),
             mimetype="application/json",
         )
         filename = "aw-bucket-export_{}.json".format(bucket_id)
@@ -511,10 +548,9 @@ class BucketExportCsvResource(Resource):
         args = request.args
         try:
             limit = int(args["limit"]) if "limit" in args else -1
-            start = iso8601.parse_date(args["start"]) if "start" in args else None
-            end = iso8601.parse_date(args["end"]) if "end" in args else None
-        except (ValueError, iso8601.ParseError) as e:
+        except ValueError as e:
             raise BadRequest("InvalidParameter", str(e))
+        start, end = _export_range()
         rows = current_app.api.export_bucket_csv(
             bucket_id, limit=limit, start=start, end=end
         )
@@ -568,7 +604,7 @@ class ImportAllResource(Resource):
                 # upload multiple files at the same time
                 # Import every file as one batch, so a failure rolls back all of them.
                 buckets = {}
-                for filename, f in request.files.items():
+                for filename, f in request.files.items(multi=True):
                     file_buckets = json.loads(f.stream.read())["buckets"]
                     if not isinstance(file_buckets, dict):
                         raise ValueError(

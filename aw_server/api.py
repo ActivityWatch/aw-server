@@ -243,7 +243,19 @@ class ServerAPI:
             exported_buckets[bid] = self.export_bucket(bid)
         return exported_buckets
 
-    def stream_export(self, bucket_id=None):
+    def stream_export(
+        self,
+        bucket_id: Optional[str] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> Iterator[str]:
+        """Stream one bucket, or all of them, as JSON.
+
+        With `start` or `end`, the events are those `get_events` returns for that
+        range: the ones overlapping it, which only the peewee storage (the
+        default) also cuts to it.
+        """
+
         # Validate before returning the generator so a missing bucket is a 404,
         # not an exception after the HTTP response has started.
         if bucket_id is not None:
@@ -259,6 +271,12 @@ class ServerAPI:
         except ValueError as e:
             raise BadRequest("InvalidExport", str(e)) from e
 
+        def events_of(bid: str) -> Iterator[Event]:
+            if start is None and end is None:
+                yield from self.db[bid].iter_events()
+            else:
+                yield from self.db[bid].get(-1, start, end)
+
         def generate():
             yield '{"buckets":{'
             for index, (bid, metadata) in enumerate(buckets.items()):
@@ -268,7 +286,7 @@ class ServerAPI:
                 yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
                     :-1
                 ] + ',"events":['
-                with closing(self.db[bid].iter_events()) as events:
+                with closing(events_of(bid)) as events:
                     for event_index, event in enumerate(events):
                         if event_index:
                             yield ","
@@ -328,8 +346,20 @@ class ServerAPI:
         # scrub IDs from events
         # (otherwise causes weird bugs with no events seemingly imported when importing events exported from aw-server-rust, which contains IDs)
         for event in bucket_data["events"]:
-            if "id" in event:
-                del event["id"]
+            if isinstance(event, dict):
+                if "id" in event:
+                    del event["id"]
+                ts = event.get("timestamp")
+                # datetime is what this Python-level API accepts for `created`
+                # and what Event(**e) parses natively; JSON payloads cannot
+                # carry one, so only the other JSON types are a client error.
+                if ts is not None and not isinstance(ts, (str, datetime)):
+                    raise ValueError(
+                        "Event timestamp must be a string, datetime or null, "
+                        f"not {type(ts).__name__!r}"
+                    )
+            else:
+                raise TypeError("Event must be an object")
 
         self.create_events(
             bucket_id,
@@ -732,10 +762,14 @@ class ServerAPI:
                 if self.query_max_events > 0
                 else self.db
             )
-            if qc is None or not qc.cacheable(period):
+            if (
+                qc is None
+                or not qc.cacheable(period)
+                or QueryCache.reads_outside_period(query)
+            ):
                 result.append(query2.query(name, query, starttime, endtime, db))
                 continue
-            key = QueryCache.key(query, period)
+            key = QueryCache.key(query, period, name)
             cached = qc.get(key)
             if cached is not None:
                 result.append(cached)

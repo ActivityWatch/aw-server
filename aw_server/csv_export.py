@@ -53,8 +53,8 @@ def _csv_record(fields: Iterable[str]) -> str:
 def _json(value: Any) -> str:
     text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
     # Keep -5 / -1.5 as valid JSON numbers; a leading "'" would break json.loads.
-    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
-    if is_number and math.isfinite(value):
+    is_integer = isinstance(value, int) and not isinstance(value, bool)
+    if is_integer or (isinstance(value, float) and math.isfinite(value)):
         return _Number(text)
     return text
 

@@ -33,11 +33,14 @@ def test_put_get_and_overlap_invalidation():
     assert c.get(k2) == [2]  # non-overlapping write keeps it
 
 
-def test_key_normalizes_timezone_not_query_text():
+def test_key_covers_query_text_name_and_offset():
     cet = timezone(timedelta(hours=1))
     same_period = (DAY1[0].astimezone(cet), DAY1[1].astimezone(cet))
-    assert QueryCache.key("a;", DAY1) == QueryCache.key("a;", same_period)
+    # STARTTIME/ENDTIME keep the client's offset, so the same instant written
+    # with another offset can give another result
+    assert QueryCache.key("a;", DAY1) != QueryCache.key("a;", same_period)
     assert QueryCache.key("a;", DAY1) != QueryCache.key("b;", DAY1)
+    assert QueryCache.key("a;", DAY1, "one") != QueryCache.key("a;", DAY1, "two")
     # whitespace inside string literals is significant
     assert QueryCache.key('RETURN = "a\n b";', DAY1) != QueryCache.key(
         'RETURN = "a\nb";', DAY1
@@ -281,6 +284,44 @@ def test_current_and_future_periods_not_cached(api):
     total(api, (now - timedelta(hours=1), now))
     total(api, (now, now + timedelta(days=1)))
     assert api.query_cache.stats()["entries"] == 0
+
+
+def test_query_name_is_part_of_the_key(api):
+    q = ["RETURN = NAME;"]
+    assert api.query2("one", q, [tp(DAY1)]) == ["one"]
+    assert api.query2("two", q, [tp(DAY1)]) == ["two"]
+
+
+def test_period_offset_is_part_of_the_key(api):
+    q = ["RETURN = STARTTIME;"]
+    plus2 = timezone(timedelta(hours=2))
+    shifted = (DAY1[0].astimezone(plus2), DAY1[1].astimezone(plus2))
+    assert api.query2("test", q, [tp(shifted)]) == [shifted[0].isoformat()]
+    assert api.query2("test", q, [tp(DAY1)]) == [DAY1[0].isoformat()]
+
+
+def test_query_reassigning_period_is_not_cached(api):
+    # Reads from DAY1 although it is run for DAY2, so a write in DAY1 doesn't
+    # invalidate an entry stored under DAY2
+    q = [
+        f'STARTTIME = "{DAY1[0].isoformat()}";',
+        f'events = query_bucket("{BUCKET}");',
+        "RETURN = sum_durations(events);",
+    ]
+    assert api.query2("test", q, [tp(DAY2)])[0].total_seconds() == 60
+    api.create_events(
+        BUCKET,
+        [Event(timestamp=DAY1[0] + timedelta(hours=3), duration=30, data={"a": 2})],
+    )
+    assert api.query2("test", q, [tp(DAY2)])[0].total_seconds() == 90
+    assert api.query_cache.stats()["entries"] == 0
+
+
+def test_reads_outside_period():
+    assert QueryCache.reads_outside_period('STARTTIME = "2024-01-01";')
+    assert QueryCache.reads_outside_period('a = 1;\n  ENDTIME="2024-01-01";')
+    assert not QueryCache.reads_outside_period("RETURN = STARTTIME;")
+    assert not QueryCache.reads_outside_period("MY_STARTTIME = 1;")
 
 
 def test_cache_opt_out(api):

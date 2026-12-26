@@ -9,6 +9,7 @@ from socket import gethostname
 from contextlib import closing
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterator,
     List,
@@ -27,7 +28,7 @@ from aw_transform import heartbeat_merge
 
 from .__about__ import __version__
 from .csv_export import events_to_csv
-from .exceptions import BadRequest, NotFound
+from .exceptions import BadRequest, NotFound, QueryAbandoned
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
 from .settings import Settings
@@ -99,13 +100,19 @@ class _EventBudget:
 
     The check counts matching rows before fetching them, so an oversized
     query fails fast with a QueryException (HTTP 400) instead of first
-    materializing millions of events.
+    materializing millions of events. 0 disables the limit.
+
+    ``check_abandoned`` is called before each fetch, and raises to stop the
+    query when nobody is waiting for the result anymore.
     """
 
-    def __init__(self, db, max_events: int, period) -> None:
+    def __init__(
+        self, db, max_events: int, period, check_abandoned: Callable[[], None]
+    ) -> None:
         self._db = db
-        self._max_events = max_events
+        self.max_events = max_events
         self._period = period
+        self.check_abandoned = check_abandoned
         self._loaded = 0
 
     def __getattr__(self, name):
@@ -115,13 +122,13 @@ class _EventBudget:
         return _BudgetedBucket(self, self._db[bucket_id], bucket_id)
 
     def charge(self, bucket_id: str, count: int) -> None:
-        if self._loaded + count > self._max_events:
+        if self._loaded + count > self.max_events:
             start, end = self._period
             raise QueryException(
                 f"Query would load {self._loaded + count} events (bucket "
                 f"'{bucket_id}' alone has {count} in {start.isoformat()}/"
                 f"{end.isoformat()}), more than the server limit of "
-                f"{self._max_events} per timeperiod. Split the query into "
+                f"{self.max_events} per timeperiod. Split the query into "
                 "shorter timeperiods, or raise query_max_events in the "
                 "aw-server config."
             )
@@ -138,10 +145,12 @@ class _BudgetedBucket:
         return getattr(self._bucket, name)
 
     def get(self, limit: int = -1, starttime=None, endtime=None):
-        count = self._bucket.get_eventcount(starttime=starttime, endtime=endtime)
-        if 0 <= limit < count:
-            count = limit
-        self._budget.charge(self._bucket_id, count)
+        self._budget.check_abandoned()
+        if self._budget.max_events > 0:
+            count = self._bucket.get_eventcount(starttime=starttime, endtime=endtime)
+            if 0 <= limit < count:
+                count = limit
+            self._budget.charge(self._bucket_id, count)
         return self._bucket.get(limit=limit, starttime=starttime, endtime=endtime)
 
 
@@ -733,16 +742,35 @@ class ServerAPI:
         self.last_event[bucket_id] = stored
         return stored
 
-    def query2(self, name, query, timeperiods, cache: bool = True):
+    def query2(
+        self,
+        name,
+        query,
+        timeperiods,
+        cache: bool = True,
+        is_abandoned: Callable[[], bool] = lambda: False,
+    ):
         """Run a query for each timeperiod.
 
         Results for periods that ended a while ago are cached in memory unless
         ``cache`` is False (see query_cache.py for invalidation).
+
+        ``is_abandoned`` is polled between timeperiods and bucket fetches. Once
+        it returns True, the rest of the work is skipped by raising
+        QueryAbandoned. Periods finished by then stay cached for a retry.
         """
         query = "".join(query)
         qc = self.query_cache if cache else None
-        result = []
+        result: List[Any] = []
+
+        def check_abandoned() -> None:
+            if is_abandoned():
+                raise QueryAbandoned(
+                    f"{len(result)} of {len(timeperiods)} timeperiods done"
+                )
+
         for timeperiod in timeperiods:
+            check_abandoned()
             period = timeperiod.split("/")[
                 :2
             ]  # iso8601 timeperiods are separated by a slash
@@ -757,10 +785,8 @@ class ServerAPI:
             except iso8601.ParseError as e:
                 raise QueryException(f"Invalid timeperiod '{timeperiod}': {e}")
             period = (starttime, endtime)
-            db: Any = (
-                _EventBudget(self.db, self.query_max_events, period)
-                if self.query_max_events > 0
-                else self.db
+            db: Any = _EventBudget(
+                self.db, self.query_max_events, period, check_abandoned
             )
             if (
                 qc is None

@@ -1,6 +1,8 @@
 import json
 import math
 import re
+import select
+import socket
 import traceback
 from datetime import datetime
 from functools import wraps
@@ -26,7 +28,7 @@ from werkzeug.exceptions import RequestEntityTooLarge
 from . import logger
 from .api import ImportRollbackError, ServerAPI
 from .csv_export import content_disposition
-from .exceptions import BadRequest
+from .exceptions import BadRequest, QueryAbandoned
 from .extension_cors import _matches_configured_origin
 from .surrogates import repair_surrogates
 
@@ -459,6 +461,25 @@ class HeartbeatResource(Resource):
 # QUERY
 
 
+def _client_disconnected(environ) -> bool:
+    """Whether the client closed the connection this request came in on.
+
+    The request body has been read by now, so a readable socket without data
+    means the client hung up. Answers False whenever that can't be determined
+    (e.g. under another WSGI server), so the request just runs to completion.
+    """
+    sock = environ.get("werkzeug.socket")
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+    except ConnectionError:
+        return True
+    except (OSError, ValueError):  # e.g. a descriptor too large for select
+        return False
+
+
 @api.route("/0/query/")
 class QueryResource(Resource):
     # TODO Docs
@@ -479,9 +500,16 @@ class QueryResource(Resource):
             cache = False
         try:
             result = current_app.api.query2(
-                name, query["query"], query["timeperiods"], cache
+                name,
+                query["query"],
+                query["timeperiods"],
+                cache,
+                is_abandoned=lambda: _client_disconnected(request.environ),
             )
             return jsonify(result)
+        except QueryAbandoned as e:
+            logger.info(f"Query stopped, the client disconnected: {e}")
+            return {"message": "Client disconnected"}, 499  # nobody reads this
         except QueryException as qe:
             traceback.print_exc()
             return {"type": type(qe).__name__, "message": str(qe)}, 400

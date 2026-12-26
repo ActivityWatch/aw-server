@@ -169,6 +169,19 @@ def _parse_event(data) -> Event:
     """Construct an Event from client JSON, raising BadRequest on malformed input."""
     if not isinstance(data, dict):
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
+    timestamp = data.get("timestamp")
+    if timestamp is not None and not isinstance(timestamp, str):
+        raise BadRequest("InvalidEvent", "Event timestamp must be a string or null")
+    event_id = data.get("id")
+    if event_id is not None:
+        # bool subclasses int and floats are silently coerced by Peewee, so
+        # require a real integer before checking the SQLite int64 range.
+        if isinstance(event_id, bool) or not isinstance(event_id, int):
+            raise BadRequest("InvalidEvent", "Event id must be an integer or null")
+        if not -(2**63) <= event_id <= 2**63 - 1:
+            raise BadRequest(
+                "InvalidEvent", "Event id is outside the SQLite int64 range"
+            )
     try:
         _validate_event_data(data.get("data"))
         return Event(**repair_surrogates(data))
@@ -324,7 +337,10 @@ class EventsResource(Resource):
         else:
             raise BadRequest("Invalid POST data", "")
 
-        events = current_app.api.create_events(bucket_id, events)
+        try:
+            events = current_app.api.create_events(bucket_id, events)
+        except ValueError as e:
+            raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         return [e.to_json_dict() for e in events], 200
 
 
@@ -433,6 +449,8 @@ class HeartbeatResource(Resource):
             return {"message": "Server busy, try again later"}, 503
         try:
             event = current_app.api.heartbeat(bucket_id, heartbeat, pulsetime)
+        except ValueError as e:
+            raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         finally:
             self.lock.release()
         return event.to_json_dict(), 200

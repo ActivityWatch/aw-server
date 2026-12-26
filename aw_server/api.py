@@ -1,16 +1,19 @@
+import copy
 import functools
 import json
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from socket import gethostname
+from contextlib import closing
 from typing import (
     Any,
     Dict,
     Iterator,
     List,
     Optional,
+    Set,
 )
 from uuid import uuid4
 
@@ -24,12 +27,22 @@ from aw_transform import heartbeat_merge
 
 from .__about__ import __version__
 from .csv_export import events_to_csv
-from .exceptions import NotFound
+from .exceptions import BadRequest, NotFound
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
 from .settings import Settings
+from .surrogates import SurrogateSafeJSONEncoder, repair_surrogates
 
 logger = logging.getLogger(__name__)
+
+
+class ImportRollbackError(RuntimeError):
+    """An import failed and rollback could not remove every created bucket.
+
+    A distinct type so the REST layer can return the remaining bucket IDs to the
+    client: those buckets are still stored, so a retry would be rejected as a
+    duplicate, and the client needs to know which ones to delete first.
+    """
 
 
 def get_device_id() -> str:
@@ -47,8 +60,14 @@ def get_device_id() -> str:
 def check_bucket_exists(f):
     @functools.wraps(f)
     def g(self, bucket_id, *args, **kwargs):
-        if bucket_id not in self.db.buckets():
-            raise NotFound("NoSuchBucket", f"There's no bucket named {bucket_id}")
+        # Datastore caches bucket handles and invalidates them on deletion.
+        # Reuse that lookup instead of loading every bucket's metadata per call.
+        try:
+            self.db[bucket_id]
+        except KeyError:
+            raise NotFound(
+                "NoSuchBucket", f"There's no bucket named {bucket_id}"
+            ) from None
         return f(self, bucket_id, *args, **kwargs)
 
     return g
@@ -67,8 +86,93 @@ def _serialized(f):
     return g
 
 
+# Most events one query timeperiod may load from storage (#187). A loaded and
+# transformed event costs roughly 1.3 KB of Python memory, so this bounds one
+# period to about 1.3 GB instead of letting an "All time" query grow until the
+# machine swaps and heartbeats stall. 0 disables the limit.
+DEFAULT_QUERY_MAX_EVENTS = 1_000_000
+
+
+class _EventBudget:
+    """Datastore view handed to query2 that refuses to load more than
+    ``max_events`` events across the ``query_bucket`` calls of one timeperiod.
+
+    The check counts matching rows before fetching them, so an oversized
+    query fails fast with a QueryException (HTTP 400) instead of first
+    materializing millions of events.
+    """
+
+    def __init__(self, db, max_events: int, period) -> None:
+        self._db = db
+        self._max_events = max_events
+        self._period = period
+        self._loaded = 0
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def __getitem__(self, bucket_id: str):
+        return _BudgetedBucket(self, self._db[bucket_id], bucket_id)
+
+    def charge(self, bucket_id: str, count: int) -> None:
+        if self._loaded + count > self._max_events:
+            start, end = self._period
+            raise QueryException(
+                f"Query would load {self._loaded + count} events (bucket "
+                f"'{bucket_id}' alone has {count} in {start.isoformat()}/"
+                f"{end.isoformat()}), more than the server limit of "
+                f"{self._max_events} per timeperiod. Split the query into "
+                "shorter timeperiods, or raise query_max_events in the "
+                "aw-server config."
+            )
+        self._loaded += count
+
+
+class _BudgetedBucket:
+    def __init__(self, budget: _EventBudget, bucket, bucket_id: str) -> None:
+        self._budget = budget
+        self._bucket = bucket
+        self._bucket_id = bucket_id
+
+    def __getattr__(self, name):
+        return getattr(self._bucket, name)
+
+    def get(self, limit: int = -1, starttime=None, endtime=None):
+        count = self._bucket.get_eventcount(starttime=starttime, endtime=endtime)
+        if 0 <= limit < count:
+            count = limit
+        self._budget.charge(self._bucket_id, count)
+        return self._bucket.get(limit=limit, starttime=starttime, endtime=endtime)
+
+
+def _forget_last_event(f):
+    """Drop the cached heartbeat state for the bucket before a non-heartbeat
+    write, so a later heartbeat re-reads the stored last event instead of
+    merging into (and replacing by ID) a stale one. Use under _serialized."""
+
+    @functools.wraps(f)
+    def g(self, bucket_id, *args, **kwargs):
+        self.last_event.pop(bucket_id, None)
+        return f(self, bucket_id, *args, **kwargs)
+
+    return g
+
+
+def _repairs_to(stored: dict, incoming: dict) -> bool:
+    try:
+        return repair_surrogates(stored) == incoming
+    except ValueError:  # keys collide after repair: not the same data
+        return False
+
+
 class ServerAPI:
-    def __init__(self, db, testing, query_cache: bool = True) -> None:
+    def __init__(
+        self,
+        db,
+        testing,
+        query_cache: bool = True,
+        query_max_events: int = DEFAULT_QUERY_MAX_EVENTS,
+    ) -> None:
         self.db = db
         self.settings = Settings(testing)
         self.testing = testing
@@ -77,6 +181,7 @@ class ServerAPI:
         # Every write below must invalidate the cache (see query_cache.py).
         self.query_cache: Optional[QueryCache] = QueryCache() if query_cache else None
         self._write_lock = threading.RLock()
+        self.query_max_events = query_max_events
 
     def _invalidate(self, ranges) -> None:
         if self.query_cache:
@@ -100,15 +205,7 @@ class ServerAPI:
     def get_buckets(self) -> Dict[str, Dict]:
         """Get dict {bucket_name: Bucket} of all buckets"""
         logger.debug("Received get request for buckets")
-        buckets = self.db.buckets()
-        for b in buckets:
-            # TODO: Move this code to aw-core?
-            last_events = self.db[b].get(limit=1)
-            if len(last_events) > 0:
-                last_event = last_events[0]
-                last_updated = last_event.timestamp + last_event.duration
-                buckets[b]["last_updated"] = last_updated.isoformat()
-        return buckets
+        return self.db.buckets(include_last_updated=True)
 
     @check_bucket_exists
     def get_bucket_metadata(self, bucket_id: str) -> Dict[str, Any]:
@@ -140,18 +237,76 @@ class ServerAPI:
 
     def export_all(self) -> Dict[str, Any]:
         """Exports all buckets and their events to a format consistent across versions"""
-        buckets = self.get_buckets()
+        buckets = self.db.buckets()
         exported_buckets = {}
         for bid in buckets.keys():
             exported_buckets[bid] = self.export_bucket(bid)
         return exported_buckets
 
+    def stream_export(self, bucket_id=None):
+        # Validate before returning the generator so a missing bucket is a 404,
+        # not an exception after the HTTP response has started.
+        if bucket_id is not None:
+            buckets = {bucket_id: self.get_bucket_metadata(bucket_id)}
+        else:
+            buckets = self.db.buckets()
+
+        # Each ID is streamed separately below, so the encoder cannot detect
+        # collisions between siblings. Validate just the keys before starting
+        # the response; keep original IDs for datastore lookups.
+        try:
+            repair_surrogates(dict.fromkeys(buckets))
+        except ValueError as e:
+            raise BadRequest("InvalidExport", str(e)) from e
+
+        def generate():
+            yield '{"buckets":{'
+            for index, (bid, metadata) in enumerate(buckets.items()):
+                if index:
+                    yield ","
+                yield json.dumps(bid, cls=SurrogateSafeJSONEncoder) + ":"
+                yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
+                    :-1
+                ] + ',"events":['
+                with closing(self.db[bid].iter_events()) as events:
+                    for event_index, event in enumerate(events):
+                        if event_index:
+                            yield ","
+                        payload = event.to_json_dict()
+                        payload.pop("id", None)
+                        yield json.dumps(payload, cls=SurrogateSafeJSONEncoder)
+                yield "]}"
+            yield "}}"
+
+        def buffered():
+            # Avoid a socket write for every separator/small event while retaining
+            # only a bounded batch (plus the largest individual event).
+            with closing(generate()) as fragments:
+                batch = []
+                size = 0
+                for fragment in fragments:
+                    batch.append(fragment)
+                    size += len(fragment)
+                    if size >= 64 * 1024:
+                        yield "".join(batch)
+                        batch = []
+                        size = 0
+                if batch:
+                    yield "".join(batch)
+
+        return buffered()
+
     @_serialized
     def import_bucket(self, bucket_data: Any):
         bucket_id = bucket_data["id"]
+        self.last_event.pop(bucket_id, None)
         logger.info(f"Importing bucket {bucket_id}")
 
-        # TODO: Check that bucket doesn't already exist
+        if bucket_id in self.db.buckets():
+            raise ValueError(
+                f"Bucket '{bucket_id}' already exists. Delete it first or rename the bucket before importing."
+            )
+
         try:
             self.db.create_bucket(
                 bucket_id,
@@ -163,6 +318,9 @@ class ServerAPI:
                     if isinstance(bucket_data["created"], datetime)
                     else iso8601.parse_date(bucket_data["created"])
                 ),
+                # Exports carry these; dropping them loses e.g. device_id.
+                name=bucket_data.get("name"),
+                data=bucket_data.get("data"),
             )
         finally:
             self._invalidate_all()
@@ -178,11 +336,73 @@ class ServerAPI:
             [Event(**e) if isinstance(e, dict) else e for e in bucket_data["events"]],
         )
 
+    @_serialized
     def import_all(self, buckets: Dict[str, Any]):
-        for bid, bucket in buckets.items():
-            self.import_bucket(bucket)
+        if not isinstance(buckets, dict):
+            raise ValueError(
+                "'buckets' must be an object mapping bucket IDs to buckets"
+            )
+        # Import bypasses REST's event parser. Repair before any writes so
+        # colliding keys cannot create a bucket that later fails to serialize.
+        try:
+            buckets = repair_surrogates(buckets)
+        except ValueError as e:
+            raise ValueError(
+                f"{e}: rename or remove the colliding keys before importing"
+            ) from e
+        # Check every bucket up front, so a rejected import writes nothing.
+        # Track seen IDs in a set: an O(n) membership check instead of the
+        # O(n^2) list.count() scan, which mattered because this runs while
+        # import_all holds the write lock shared by bucket and event writes.
+        bucket_ids = [bucket["id"] for bucket in buckets.values()]
+        seen: Set[str] = set()
+        for bucket_id in bucket_ids:
+            if bucket_id in seen:
+                raise ValueError(
+                    f"Bucket '{bucket_id}' appears more than once in the import."
+                )
+            seen.add(bucket_id)
+            if bucket_id in self.db.buckets():
+                raise ValueError(
+                    f"Bucket '{bucket_id}' already exists. Delete it first or rename the bucket before importing."
+                )
+        try:
+            for bucket in buckets.values():
+                self.import_bucket(bucket)
+        except Exception as import_error:
+            # None of these buckets existed before (checked above, under the
+            # write lock), so any that exist now were created by this import,
+            # including one whose events failed after the bucket was created.
+            existing = self.db.buckets()
+            failed_rollbacks = []
+            for bucket_id in seen:
+                if bucket_id not in existing:
+                    continue
+                try:
+                    self.delete_bucket(bucket_id)
+                except Exception:
+                    # Keep rolling back the remaining buckets, but record the
+                    # failure: a bucket left behind must not be reported as a
+                    # clean partial import.
+                    logger.exception(
+                        "Failed to roll back bucket '%s' after a failed import",
+                        bucket_id,
+                    )
+                    failed_rollbacks.append(bucket_id)
+            if failed_rollbacks:
+                # The import failed *and* the rollback is incomplete: these
+                # buckets are still stored, so a retry would be rejected as a
+                # duplicate. Surface this as a server error (not the
+                # client-fault 400) with the partial state spelled out.
+                raise ImportRollbackError(
+                    "Import failed and rollback could not remove bucket(s) "
+                    f"{failed_rollbacks!r}; they remain stored. "
+                    f"Original error: {import_error!r}"
+                ) from import_error
+            raise
 
     @_serialized
+    @_forget_last_event
     def create_bucket(
         self,
         bucket_id: str,
@@ -201,8 +421,8 @@ class ServerAPI:
         Returns True if successful, otherwise false if a bucket with the given ID already existed.
         """
         if created is None:
-            created = datetime.now()
-        if bucket_id in self.db.buckets():
+            created = datetime.now(timezone.utc)
+        if self.db.has_bucket(bucket_id):
             return False
         if hostname == "!local":
             info = self.get_info()
@@ -225,6 +445,7 @@ class ServerAPI:
 
     @check_bucket_exists
     @_serialized
+    @_forget_last_event
     def update_bucket(
         self,
         bucket_id: str,
@@ -237,7 +458,7 @@ class ServerAPI:
         try:
             self.db.update_bucket(
                 bucket_id,
-                type=event_type,
+                type_id=event_type,
                 client=client,
                 hostname=hostname,
                 data=data,
@@ -249,13 +470,15 @@ class ServerAPI:
 
     @check_bucket_exists
     @_serialized
+    @_forget_last_event
     def delete_bucket(self, bucket_id: str) -> None:
         """Delete a bucket"""
         try:
             self.db.delete_bucket(bucket_id)
         finally:
             self._invalidate_all()
-        logger.debug(f"Deleted bucket '{bucket_id}'")
+            self.last_event.pop(bucket_id, None)
+        logger.debug("Deleted bucket '%s'", bucket_id)
         return None
 
     @check_bucket_exists
@@ -266,7 +489,7 @@ class ServerAPI:
     ) -> Optional[Event]:
         """Get a single event from a bucket"""
         logger.debug(
-            f"Received get request for event {event_id} in bucket '{bucket_id}'"
+            "Received get request for event %s in bucket '%s'", event_id, bucket_id
         )
         event = self.db[bucket_id].get_by_id(event_id)
         return event.to_json_dict() if event else None
@@ -280,7 +503,7 @@ class ServerAPI:
         end: Optional[datetime] = None,
     ) -> List[Event]:
         """Get events from a bucket"""
-        logger.debug(f"Received get request for events in bucket '{bucket_id}'")
+        logger.debug("Received get request for events in bucket '%s'", bucket_id)
         if limit is None:  # Let limit = None also mean "no limit"
             limit = -1
         events = [
@@ -290,6 +513,7 @@ class ServerAPI:
 
     @check_bucket_exists
     @_serialized
+    @_forget_last_event
     def create_events(self, bucket_id: str, events: List[Event]) -> List[Event]:
         """Create events for a bucket. Can handle both single events and multiple ones.
 
@@ -304,6 +528,9 @@ class ServerAPI:
                 old = self.db[bucket_id].get_by_id(e.id)
                 if old:
                     affected.append(event_range(old))
+        # The cached last heartbeat may no longer be the bucket's last event,
+        # and a heartbeat merging into it would replace the wrong one.
+        self.last_event.pop(bucket_id, None)
         try:
             if len(events) == 1:
                 # Pass as single Event so Bucket.insert uses insert_one (returns Event with ID)
@@ -323,11 +550,12 @@ class ServerAPI:
         end: Optional[datetime] = None,
     ) -> int:
         """Get eventcount from a bucket"""
-        logger.debug(f"Received get request for eventcount in bucket '{bucket_id}'")
+        logger.debug("Received get request for eventcount in bucket '%s'", bucket_id)
         return self.db[bucket_id].get_eventcount(start, end)
 
     @check_bucket_exists
     @_serialized
+    @_forget_last_event
     def delete_event(self, bucket_id: str, event_id) -> bool:
         """Delete a single event from a bucket"""
         old = self.db[bucket_id].get_by_id(event_id)
@@ -336,6 +564,36 @@ class ServerAPI:
         finally:
             if old:
                 self._invalidate([event_range(old)])
+                # If the deleted event was the cached heartbeat last_event, a
+                # subsequent heartbeat would merge into the deleted event and
+                # replace_last() would overwrite whatever is now the stored
+                # last event. Drop the cache so it is re-read from storage.
+                self.last_event.pop(bucket_id, None)
+
+    @check_bucket_exists
+    @_serialized
+    def delete_events(self, bucket_id: str, event_ids: List[int]) -> int:
+        """Delete many events from a bucket in one request.
+
+        Unknown and duplicate ids are ignored. Returns the number of events
+        that existed and were deleted.
+        """
+        ranges = []
+        deleted = 0
+        try:
+            for event_id in dict.fromkeys(event_ids):
+                old = self.db[bucket_id].get_by_id(event_id)
+                if old:
+                    ranges.append(event_range(old))
+                    if self.db[bucket_id].delete(event_id):
+                        deleted += 1
+            return deleted
+        finally:
+            if ranges:
+                self._invalidate(ranges)
+                # Same reason as delete_event: a deleted event may be the
+                # cached heartbeat last_event.
+                self.last_event.pop(bucket_id, None)
 
     @check_bucket_exists
     @_serialized
@@ -362,23 +620,13 @@ class ServerAPI:
         Inspired by: https://wakatime.com/developers#heartbeats
         """
         logger.debug(
-            "Received heartbeat in bucket '{}'\n\ttimestamp: {}, duration: {}, pulsetime: {}\n\tdata: {}".format(
-                bucket_id,
-                heartbeat.timestamp,
-                heartbeat.duration,
-                pulsetime,
-                heartbeat.data,
-            )
+            "Received heartbeat in bucket '%s'\n\ttimestamp: %s, duration: %s, pulsetime: %s\n\tdata: %s",
+            bucket_id,
+            heartbeat.timestamp,
+            heartbeat.duration,
+            pulsetime,
+            heartbeat.data,
         )
-
-        # The endtime here is set such that in the event that the heartbeat is older than an
-        # existing event we should try to merge it with the last event before the heartbeat instead.
-        # FIXME: This (the endtime=heartbeat.timestamp) gets rid of the "heartbeat was older than last event"
-        #        warning and also causes a already existing "newer" event to be overwritten in the
-        #        replace_last call below. This is problematic.
-        # Solution: This could be solved if we were able to replace arbitrary events.
-        #           That way we could double check that the event has been applied
-        #           and if it hasn't we simply replace it with the updated counterpart.
 
         last_event = None
         if bucket_id not in self.last_event:
@@ -386,17 +634,21 @@ class ServerAPI:
             if len(last_events) > 0:
                 last_event = last_events[0]
         else:
-            last_event = self.last_event[bucket_id]
+            last_event = copy.copy(self.last_event[bucket_id])
 
         if last_event:
+            if last_event.data != heartbeat.data and _repairs_to(
+                last_event.data, heartbeat.data
+            ):
+                # Stored before write-side surrogate repair: merge as the repaired form.
+                last_event = copy.copy(last_event)
+                last_event.data = heartbeat.data
             if last_event.data == heartbeat.data:
                 merged = heartbeat_merge(last_event, heartbeat, pulsetime)
                 if merged is not None:
                     # Heartbeat was merged into last_event
                     logger.debug(
-                        "Received valid heartbeat, merging. (bucket: {})".format(
-                            bucket_id
-                        )
+                        "Received valid heartbeat, merging. (bucket: %s)", bucket_id
                     )
                     affected = [event_range(last_event), event_range(merged)]
                     if merged.id is None and self.query_cache:
@@ -405,7 +657,7 @@ class ServerAPI:
                         # out-of-order heartbeat), so invalidate its range too.
                         stored = self.db[bucket_id].get(limit=1)
                         affected += [event_range(e) for e in stored]
-                    self.last_event[bucket_id] = merged
+                    replaced = False
                     try:
                         # Replace the event we merged into by id. replace_last()
                         # targets whichever event sorts last by timestamp, which
@@ -413,37 +665,43 @@ class ServerAPI:
                         # it gets overwritten with a copy of this one, leaving
                         # same-timestamp duplicates (aw-watcher-afk#61).
                         if merged.id is not None:
-                            self.db[bucket_id].replace(merged.id, merged)
+                            replaced = self.db[bucket_id].replace(merged.id, merged)
                         else:
                             self.db[bucket_id].replace_last(merged)
+                            replaced = True
                     finally:
                         self._invalidate(affected)
-                    return merged
+                    if replaced:
+                        self.last_event[bucket_id] = merged
+                        return merged
+                    # The row may have been removed by another datastore user.
+                    self.last_event.pop(bucket_id, None)
                 else:
                     logger.info(
-                        "Received heartbeat after pulse window, inserting as new event. (bucket: {})".format(
-                            bucket_id
-                        )
+                        "Received heartbeat after pulse window, inserting as new event. (bucket: %s)",
+                        bucket_id,
                     )
             else:
                 logger.debug(
-                    "Received heartbeat with differing data, inserting as new event. (bucket: {})".format(
-                        bucket_id
-                    )
+                    "Received heartbeat with differing data, inserting as new event. (bucket: %s)",
+                    bucket_id,
                 )
         else:
             logger.info(
-                "Received heartbeat, but bucket was previously empty, inserting as new event. (bucket: {})".format(
-                    bucket_id
-                )
+                "Received heartbeat, but bucket was previously empty, inserting as new event. (bucket: %s)",
+                bucket_id,
             )
 
         try:
-            self.db[bucket_id].insert(heartbeat)
+            inserted = self.db[bucket_id].insert(heartbeat)
         finally:
             self._invalidate([event_range(heartbeat)])
-        self.last_event[bucket_id] = heartbeat
-        return heartbeat
+        # Cache the event as stored, with the id insert() assigned. Without the
+        # id, a later merge falls back to replace_last(), which targets whatever
+        # sorts last by timestamp and can overwrite a newer event.
+        stored = inserted if inserted is not None else heartbeat
+        self.last_event[bucket_id] = stored
+        return stored
 
     def query2(self, name, query, timeperiods, cache: bool = True):
         """Run a query for each timeperiod.
@@ -469,8 +727,13 @@ class ServerAPI:
             except iso8601.ParseError as e:
                 raise QueryException(f"Invalid timeperiod '{timeperiod}': {e}")
             period = (starttime, endtime)
+            db: Any = (
+                _EventBudget(self.db, self.query_max_events, period)
+                if self.query_max_events > 0
+                else self.db
+            )
             if qc is None or not qc.cacheable(period):
-                result.append(query2.query(name, query, starttime, endtime, self.db))
+                result.append(query2.query(name, query, starttime, endtime, db))
                 continue
             key = QueryCache.key(query, period)
             cached = qc.get(key)
@@ -478,7 +741,7 @@ class ServerAPI:
                 result.append(cached)
                 continue
             started = qc.generation()
-            res = query2.query(name, query, starttime, endtime, self.db)
+            res = query2.query(name, query, starttime, endtime, db)
             qc.put(key, period, res, started)
             result.append(res)
         return result

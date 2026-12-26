@@ -1,31 +1,44 @@
 name: Build
 
 on:
+  workflow_dispatch:
   push:
     branches: [ master ]
   pull_request:
     branches: [ master ]
 
+# One run per workflow and ref. On PRs a new push cancels the superseded run.
+# On master the running build finishes, and queued intermediates collapse to
+# the newest commit, so a burst of merges doesn't queue a full build each.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     env:
       RELEASE: false
       SKIP_WEBUI: true
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macOS-latest]
+        os: [ubuntu-24.04, windows-latest, macOS-latest]
         python_version: [3.9]
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
       with:
         submodules: 'recursive'
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python_version }}
+        cache: 'pip'
+        cache-dependency-path: |
+          pyproject.toml
+          poetry.lock
     - name: Install dependencies
       shell: bash
       run: |
@@ -38,44 +51,22 @@ jobs:
       run: |
         source venv/bin/activate || source venv/Scripts/activate
         make test
+    - name: Typecheck
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        source venv/bin/activate || source venv/Scripts/activate
+        make typecheck
     - name: Report coverage
       shell: bash
       run: |
         # allow failures since codecov servers can be grumpy
         bash <(curl -s https://codecov.io/bash) || true
+    # PyInstaller packaging runs on Linux on every PR and on all 3 OSes on master/dispatch.
     - name: Package
+      if: github.event_name != 'pull_request' || runner.os == 'Linux'
       shell: bash
       run: |
         source venv/bin/activate || source venv/Scripts/activate
         pip install pyinstaller
         make package
-
-  typecheck:
-    runs-on: ${{ matrix.os }}
-    env:
-      RELEASE: false
-      SKIP_WEBUI: true
-    strategy:
-      matrix:
-        os: [ubuntu-latest]
-        python_version: [3.9]
-    steps:
-    - uses: actions/checkout@v3
-      with:
-        submodules: 'recursive'
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: ${{ matrix.python_version }}
-    - name: Install dependencies
-      shell: bash
-      run: |
-        pip install poetry
-        python -m venv venv
-        source venv/bin/activate || source venv/Scripts/activate
-        make build
-    - name: Typecheck
-      shell: bash
-      run: |
-        source venv/bin/activate || source venv/Scripts/activate
-        make typecheck

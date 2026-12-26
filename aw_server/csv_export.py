@@ -4,15 +4,20 @@ CSV export of a bucket's events, matching aw-server-rust's
 use the same endpoint against either server.
 
 Columns are ``id``, ``timestamp``, ``duration``, then the union of data keys
-across all exported events (first-seen order). Above ``MAX_CSV_DATA_COLUMNS``
-keys, a single ``data`` column holds each event's data as JSON instead.
+across all exported events (first-seen order); a data key that collides with
+an earlier column name gets a ``data.`` prefix. Above ``MAX_CSV_DATA_COLUMNS``
+keys, or if any event has non-object data, a single ``data`` column holds
+each event's data as JSON instead.
 """
 
 import json
+import math
 from datetime import timedelta, timezone
 from typing import Any, Dict, Iterable, Iterator, List
+from urllib.parse import quote
 
 from aw_core.models import Event
+from werkzeug.http import dump_options_header
 
 MAX_CSV_DATA_COLUMNS = 32
 
@@ -21,7 +26,13 @@ _FORMULA_LEADING_WHITESPACE = " \t\r\n"
 _FORMULA_STARTERS = ("=", "+", "-", "@")
 
 
+class _Number(str):
+    """A finite JSON number. It is not a formula, so it is exported unchanged."""
+
+
 def _neutralize_formula(s: str) -> str:
+    if isinstance(s, _Number):
+        return s
     if s.lstrip(_FORMULA_LEADING_WHITESPACE).startswith(_FORMULA_STARTERS):
         return "'" + s
     return s
@@ -40,7 +51,12 @@ def _csv_record(fields: Iterable[str]) -> str:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    # Keep -5 / -1.5 as valid JSON numbers; a leading "'" would break json.loads.
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if is_number and math.isfinite(value):
+        return _Number(text)
+    return text
 
 
 def _duration(duration: timedelta) -> str:
@@ -62,18 +78,40 @@ def _field(value: Any) -> str:
     return _json(value)
 
 
+def _header_names(data_keys: List[str]) -> List[str]:
+    """``id``, ``timestamp``, ``duration``, then one name per data key.
+
+    A data key that would repeat an earlier header name (e.g. a data key
+    ``duration``) is prefixed with ``data.`` until unique, like aw-server-rust.
+    Only the header changes; values are still read by the original key.
+    """
+    names = ["id", "timestamp", "duration"]
+    used = set(names)
+    for key in data_keys:
+        name = key
+        while name in used:
+            name = "data." + name
+        used.add(name)
+        names.append(name)
+    return names
+
+
 def events_to_csv(events: List[Event]) -> Iterator[str]:
     """Yield CSV records for events, in the order given."""
+    # Previously accepted data may be a list or scalar. Choose the lossless
+    # JSON fallback before discovering object keys (scalars may not be iterable).
+    data_json_column = any(not isinstance(e.data, dict) for e in events)
     keys: Dict[str, None] = {}
-    for e in events:
-        for k in e.data:
-            keys.setdefault(k)
+    if not data_json_column:
+        for e in events:
+            for k in e.data:
+                keys.setdefault(k)
     data_keys = list(keys)
-    data_json_column = len(data_keys) > MAX_CSV_DATA_COLUMNS
+    data_json_column = data_json_column or len(data_keys) > MAX_CSV_DATA_COLUMNS
     if data_json_column:
         data_keys = ["data"]
 
-    yield _csv_record(["id", "timestamp", "duration"] + data_keys)
+    yield _csv_record(_header_names(data_keys))
     for e in events:
         fields = [
             "" if e.id is None else str(e.id),
@@ -88,9 +126,12 @@ def events_to_csv(events: List[Event]) -> Iterator[str]:
 
 
 def content_disposition(filename: str) -> str:
-    """Quoted attachment filename with header-breaking characters replaced."""
+    """WSGI-safe attachment with an ASCII fallback and RFC 5987 Unicode name."""
     safe = "".join(
         "_" if (ord(c) < 32 or 127 <= ord(c) < 160 or c in '"\\;') else c
         for c in filename
     )
-    return f'attachment; filename="{safe}"'
+    options = {"filename": "".join(c if c.isascii() else "_" for c in safe)}
+    if not safe.isascii():
+        options["filename*"] = "UTF-8''" + quote(safe, safe="!#$&+-.^_`|~")
+    return dump_options_header("attachment", options)

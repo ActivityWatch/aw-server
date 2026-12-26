@@ -1,8 +1,11 @@
 import json
+import math
+import re
 import traceback
 from functools import wraps
 from threading import Lock
 from typing import Callable, Dict, Optional, TypeVar
+from urllib.parse import urlsplit
 
 import iso8601
 from aw_core import schema
@@ -13,16 +16,18 @@ from flask import (
     Response,
     current_app,
     jsonify,
-    make_response,
     request,
     stream_with_context,
 )
 from flask_restx import Api, Resource, fields
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import logger
-from .api import ServerAPI
+from .api import ImportRollbackError, ServerAPI
 from .csv_export import content_disposition
 from .exceptions import BadRequest, Unauthorized
+from .extension_cors import _matches_configured_origin
+from .surrogates import repair_surrogates
 
 T = TypeVar("T")
 
@@ -45,7 +50,31 @@ def host_header_check(f):
         elif req_host is None:
             return {"message": "host header is missing"}, 400
         else:
-            if req_host.split(":")[0] not in ["localhost", "127.0.0.1", server_host]:
+            try:
+                # Host is an authority: IPv6 literals use brackets, optionally
+                # followed by a port. Splitting on ':' truncates them to '['.
+                authority = urlsplit("//" + req_host)
+                # urlsplit accepts empty ports and discards empty query or
+                # fragment delimiters. Require a complete Host authority too.
+                valid = (
+                    re.fullmatch(
+                        r"(?:\[[^\[\]\s/?#@]+\]|[^\s:/?#@\[\]]+)(?::[0-9]+)?",
+                        req_host,
+                    )
+                    is not None
+                    and authority.hostname
+                    in ["localhost", "127.0.0.1", "::1", server_host.lower()]
+                    and authority.username is None
+                    and authority.password is None
+                    and not authority.path
+                    and not authority.query
+                    and not authority.fragment
+                )
+                # Validate the optional port too (including unbracketed IPv6).
+                authority.port
+            except ValueError:
+                valid = False
+            if not valid:
                 return {"message": f"host header is invalid (was {req_host})"}, 400
         return f(*args, **kwargs)
 
@@ -123,12 +152,25 @@ def _parse_arg(args, name: str, parse: Callable[[str], T]) -> Optional[T]:
         raise BadRequest("InvalidParameter", f"Invalid value for parameter {name}: {e}")
 
 
+def _validate_event_data(value: object) -> None:
+    """Reject numbers that would make the stored event invalid JSON on read."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise BadRequest("InvalidEvent", "Numbers in event data must be finite")
+    if isinstance(value, dict):
+        for item in value.values():
+            _validate_event_data(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_event_data(item)
+
+
 def _parse_event(data) -> Event:
     """Construct an Event from client JSON, raising BadRequest on malformed input."""
     if not isinstance(data, dict):
         raise BadRequest("InvalidEvent", "Event must be a JSON object")
     try:
-        return Event(**data)
+        _validate_event_data(data.get("data"))
+        return Event(**repair_surrogates(data))
     except (ValueError, TypeError) as e:
         raise BadRequest("InvalidEvent", f"Invalid event: {e}")
 
@@ -270,9 +312,9 @@ class EventsResource(Resource):
     def post(self, bucket_id):
         data = request.get_json()
         logger.debug(
-            "Received post request for event in bucket '{}' and data: {}".format(
-                bucket_id, data
-            )
+            "Received post request for event in bucket '%s' and data: %s",
+            bucket_id,
+            data,
         )
 
         if isinstance(data, dict):
@@ -301,13 +343,43 @@ class EventCountResource(Resource):
         return events, 200
 
 
+# Each id is one datastore round-trip under the write lock, so an unbounded
+# list would let one request stall all event writes. Matches aw-server-rust.
+MAX_BULK_DELETE_IDS = 10_000
+
+
+@api.route("/0/buckets/<string:bucket_id>/events/delete")
+class EventsDeleteResource(Resource):
+    @copy_doc(ServerAPI.delete_events)
+    def post(self, bucket_id: str):
+        data = request.get_json(silent=True)
+        ids = data.get("ids") if isinstance(data, dict) else None
+        if not isinstance(ids, list) or not all(
+            isinstance(i, int)
+            and not isinstance(i, bool)
+            and 0 <= i <= 9223372036854775807  # non-negative, within SQLite int64 range
+            for i in ids
+        ):
+            raise BadRequest(
+                "InvalidBody", 'Body must be {"ids": [...]} with integer ids'
+            )
+        if len(ids) > MAX_BULK_DELETE_IDS:
+            raise RequestEntityTooLarge(
+                f"Too many ids in bulk delete request: {len(ids)} "
+                f"(max {MAX_BULK_DELETE_IDS})"
+            )
+        return current_app.api.delete_events(bucket_id, ids), 200
+
+
 @api.route("/0/buckets/<string:bucket_id>/events/<int:event_id>")
 class EventResource(Resource):
     @api.doc(model=event)
     @copy_doc(ServerAPI.get_event)
     def get(self, bucket_id: str, event_id: int):
         logger.debug(
-            f"Received get request for event with id '{event_id}' in bucket '{bucket_id}'"
+            "Received get request for event with id '%s' in bucket '%s'",
+            event_id,
+            bucket_id,
         )
         event = current_app.api.get_event(bucket_id, event_id)
         if event:
@@ -318,9 +390,9 @@ class EventResource(Resource):
     @copy_doc(ServerAPI.delete_event)
     def delete(self, bucket_id: str, event_id: int):
         logger.debug(
-            "Received delete request for event with id '{}' in bucket '{}'".format(
-                event_id, bucket_id
-            )
+            "Received delete request for event with id '%s' in bucket '%s'",
+            event_id,
+            bucket_id,
         )
         success = current_app.api.delete_event(bucket_id, event_id)
         return {"success": success}, 200
@@ -347,6 +419,8 @@ class HeartbeatResource(Resource):
         pulsetime = _parse_arg(request.args, "pulsetime", float)
         if pulsetime is None:
             raise BadRequest("MissingParameter", "Missing required parameter pulsetime")
+        if not math.isfinite(pulsetime):
+            raise BadRequest("InvalidParameter", "Parameter pulsetime must be finite")
 
         # This lock is meant to ensure that only one heartbeat is processed at a time,
         # as the heartbeat function is not thread-safe.
@@ -403,13 +477,12 @@ class ExportAllResource(Resource):
     @api.doc(model=buckets_export)
     @copy_doc(ServerAPI.export_all)
     def get(self):
-        buckets_export = current_app.api.export_all()
-        payload = {"buckets": buckets_export}
-        response = make_response(json.dumps(payload))
-        filename = "aw-buckets-export.json"
-        response.headers["Content-Disposition"] = "attachment; filename={}".format(
-            filename
+        response = Response(
+            stream_with_context(current_app.api.stream_export()),
+            mimetype="application/json",
         )
+        filename = "aw-buckets-export.json"
+        response.headers["Content-Disposition"] = content_disposition(filename)
         return response
 
 
@@ -419,13 +492,12 @@ class BucketExportResource(Resource):
     @api.doc(model=buckets_export)
     @copy_doc(ServerAPI.export_bucket)
     def get(self, bucket_id):
-        bucket_export = current_app.api.export_bucket(bucket_id)
-        payload = {"buckets": {bucket_export["id"]: bucket_export}}
-        response = make_response(json.dumps(payload))
-        filename = "aw-bucket-export_{}.json".format(bucket_export["id"])
-        response.headers["Content-Disposition"] = "attachment; filename={}".format(
-            filename
+        response = Response(
+            stream_with_context(current_app.api.stream_export(bucket_id)),
+            mimetype="application/json",
         )
+        filename = "aw-bucket-export_{}.json".format(bucket_id)
+        response.headers["Content-Disposition"] = content_disposition(filename)
         return response
 
 
@@ -453,23 +525,80 @@ class BucketExportCsvResource(Resource):
         return response
 
 
+def _import_origin_allowed(origin: str) -> bool:
+    """Same-origin (the bundled web UI) or an origin the user configured.
+
+    Same-origin means scheme, host and port all match the request, as browsers
+    define an origin. Behind a reverse proxy (for example one terminating TLS),
+    the browser sends the public ``Origin: https://aw.example.com`` while the
+    request arrives over plain HTTP with a local Host (the server's host check
+    refuses others), so the import is refused. Add the public origin to
+    ``cors_origins``. Forwarded headers are deliberately not trusted here: any
+    client can set them.
+    """
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.scheme == request.scheme and parts.netloc.lower() == request.host.lower():
+        return True
+    return any(
+        # Flask-CORS treats "*" as every origin; honour the same opt-in here.
+        pattern == "*" or _matches_configured_origin(origin, pattern)
+        for pattern in current_app.config.get("AW_CORS_USER_ORIGINS", [])
+    )
+
+
 @api.route("/0/import")
 class ImportAllResource(Resource):
     @api.expect(buckets_export)
     @copy_doc(ServerAPI.import_all)
     def post(self):
-        # If import comes from a form in th web-ui
-        if len(request.files) > 0:
-            # web-ui form only allows one file, but technically it's possible to
-            # upload multiple files at the same time
-            for filename, f in request.files.items():
-                buckets = json.loads(f.stream.read())["buckets"]
+        # A multipart upload is a CORS "simple request", sent without a
+        # preflight, so CORS alone would let any web page import data.
+        origin = request.headers.get("Origin")
+        if origin is not None and not _import_origin_allowed(origin):
+            safe_origin = origin.replace("\r", "").replace("\n", "")
+            logger.warning(f"Rejected import from cross-site origin {safe_origin!r}")
+            return {"message": f"Import from origin {origin!r} is not allowed"}, 403
+        try:
+            # If import comes from a form in the web-ui
+            if len(request.files) > 0:
+                # web-ui form only allows one file, but technically it's possible to
+                # upload multiple files at the same time
+                # Import every file as one batch, so a failure rolls back all of them.
+                buckets = {}
+                for filename, f in request.files.items():
+                    file_buckets = json.loads(f.stream.read())["buckets"]
+                    if not isinstance(file_buckets, dict):
+                        raise ValueError(
+                            "'buckets' must be an object mapping bucket IDs to buckets"
+                        )
+                    for key, bucket in file_buckets.items():
+                        if key in buckets:
+                            raise ValueError(
+                                f"Bucket '{key}' appears in more than one uploaded file."
+                            )
+                        buckets[key] = bucket
                 current_app.api.import_all(buckets)
-        # Normal import from body
-        else:
-            buckets = request.get_json()["buckets"]
-            current_app.api.import_all(buckets)
-        return None, 200
+            # Normal import from body
+            else:
+                buckets = request.get_json()["buckets"]
+                current_app.api.import_all(buckets)
+        except ImportRollbackError as e:
+            # The import failed *and* rollback could not remove some created
+            # buckets: they are still stored, so a retry would be rejected as a
+            # duplicate. This is a server-side failure, but the message names the
+            # buckets to clean up before retrying.
+            logger.error(f"Import failed with incomplete rollback: {e!r}")
+            return {"message": str(e)}, 500
+        except (KeyError, TypeError, ValueError) as e:
+            # Malformed export or a bucket that already exists: the client's
+            # fault, so a 400 with a message instead of a traceback.
+            logger.warning(f"Import failed: {e!r}")
+            reason = f"missing field {e}" if isinstance(e, KeyError) else str(e)
+            return {"message": f"Import failed: {reason}"}, 400
+        return {"message": "Import successful"}, 200
 
 
 # LOGGING
@@ -495,5 +624,18 @@ class SettingsResource(Resource):
     def post(self, key: str):
         if not key:
             raise BadRequest("MissingParameter", "Missing required parameter key")
-        data = current_app.api.set_setting(key, request.get_json())
+        try:
+            data = current_app.api.set_setting(key, request.get_json())
+        except OSError as e:
+            # Only I/O failures get this response; validation errors still propagate.
+            path = str(current_app.api.settings.config_file)
+            reason = e.strerror or str(e)
+            logger.error(
+                f"Unable to save settings to {path}: {reason} (errno {e.errno})"
+            )
+            return {
+                "message": f"Unable to save settings to {path}: {reason}",
+                "path": path,
+                "errno": e.errno,
+            }, 500
         return data

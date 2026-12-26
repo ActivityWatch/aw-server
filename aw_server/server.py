@@ -1,11 +1,13 @@
 import logging
 import os
+import sys
 from datetime import datetime, timedelta
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import aw_datastore
 import flask.json.provider
 from aw_datastore import Datastore
+from aw_datastore.storages.peewee import PeeweeStorage
 from flask import (
     Blueprint,
     Flask,
@@ -15,8 +17,9 @@ from flask import (
 from flask_cors import CORS
 
 from . import auth, extension_cors, rest
-from .api import ServerAPI
+from .api import DEFAULT_QUERY_MAX_EVENTS, ServerAPI
 from .custom_static import get_custom_static_blueprint
+from .surrogates import SurrogateSafeJSONEncoder, may_hold_surrogate, repair_surrogates
 from .log import FlaskLogHandler
 
 logger = logging.getLogger(__name__)
@@ -39,6 +42,7 @@ class AWFlask(Flask):
         static_url_path="",
         query_cache: bool = True,
         api_key: str = "",
+        query_max_events: int = DEFAULT_QUERY_MAX_EVENTS,
     ):
         if cors_origins is None:
             cors_origins = []
@@ -57,6 +61,8 @@ class AWFlask(Flask):
             static_url_path=static_url_path,
         )
         self.config["HOST"] = host  # needed for host-header check
+        # flask_restx resources serialize with stdlib json, not the provider above
+        self.config["RESTX_JSON"] = {"cls": SurrogateSafeJSONEncoder}
         with self.app_context():
             _config_cors(cors_origins, testing)
             auth.register(self, api_key or None)
@@ -65,7 +71,25 @@ class AWFlask(Flask):
         if storage_method is None:
             storage_method = aw_datastore.get_storage_methods()["memory"]
         db = Datastore(storage_method, testing=testing)
-        self.api = ServerAPI(db=db, testing=testing, query_cache=query_cache)
+        if isinstance(db.storage_strategy, PeeweeStorage):
+            database = db.storage_strategy.db
+            # aw-core enables WAL for concurrent readers and writers. Close
+            # its initialization connection before serving request threads.
+            database.close()
+
+            @self.teardown_request
+            def close_database(error):
+                # Peewee opens connections lazily and keeps them thread-local.
+                # Release cursors/locks even if handling a request failed.
+                if not database.is_closed():
+                    database.close()
+
+        self.api = ServerAPI(
+            db=db,
+            testing=testing,
+            query_cache=query_cache,
+            query_max_events=query_max_events,
+        )
 
         self.register_blueprint(root)
         self.register_blueprint(rest.blueprint)
@@ -85,6 +109,12 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
             pass
         return super().default(obj)
 
+    def dumps(self, obj: Any, **kwargs: Any) -> str:
+        dumped = super().dumps(obj, **kwargs)
+        if not may_hold_surrogate(dumped):
+            return dumped
+        return super().dumps(repair_surrogates(obj), **kwargs)
+
 
 @root.route("/")
 def static_root():
@@ -102,6 +132,9 @@ def static_js(path):
 
 
 def _config_cors(cors_origins: List[str], testing: bool):
+    # Work on a copy: appending the defaults below to the caller's list would
+    # leak them into the next app built from the same list.
+    cors_origins = list(cors_origins)
     if cors_origins:
         logger.warning(
             "Running with additional allowed CORS origins specified through config "
@@ -115,6 +148,8 @@ def _config_cors(cors_origins: List[str], testing: bool):
     # Capture user-configured origins before appending the built-in wildcard.
     # extension_cors uses this list to exempt explicit opt-ins from scope narrowing.
     user_origins = list(cors_origins)
+    # /api/0/import checks Origin against these itself (see rest.py).
+    current_app.config["AW_CORS_USER_ORIGINS"] = user_origins
 
     # TODO: This could probably be more specific
     #       See https://github.com/ActivityWatch/aw-server/pull/43#issuecomment-386888769
@@ -138,6 +173,7 @@ def _start(
     custom_static: Optional[Dict[str, str]] = None,
     query_cache: bool = True,
     api_key: str = "",
+    query_max_events: int = DEFAULT_QUERY_MAX_EVENTS,
 ):
     app = AWFlask(
         host,
@@ -147,6 +183,7 @@ def _start(
         custom_static=custom_static,
         query_cache=query_cache,
         api_key=api_key,
+        query_max_events=query_max_events,
     )
     try:
         app.run(
@@ -157,6 +194,26 @@ def _start(
             use_reloader=False,
             threaded=True,
         )
+    except SystemExit as e:
+        # werkzeug handles bind failures itself: it prints the error to stderr
+        # and calls sys.exit(1). aw-qt spawns modules without a console, so that
+        # message is lost; log the likely cause before the process exits.
+        if e.code not in (None, 0):
+            logger.error(
+                f"Server failed to start: could not bind to {host}:{port}. "
+                "The port may be in use by another program, or blocked by the "
+                "operating system."
+            )
+            if sys.platform == "win32":
+                logger.error(
+                    "On Windows this is often caused by Hyper-V/WSL reserving a "
+                    "range of ports. Check with `netsh interface ipv4 show "
+                    "excludedportrange protocol=tcp`. To reserve the port for "
+                    f"ActivityWatch, run `net stop winnat`, `netsh interface ipv4 "
+                    f"add excludedportrange protocol=tcp startport={port} "
+                    "numberofports=1`, then `net start winnat` as administrator."
+                )
+        raise
     except OSError as e:
         logger.exception(e)
         raise e

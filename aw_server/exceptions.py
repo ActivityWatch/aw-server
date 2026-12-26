@@ -17,3 +17,7 @@ class Unauthorized(werkzeug.exceptions.Unauthorized):
     def __init__(self, type: str, message: str) -> None:
         super().__init__(message)
         self.type = type
+
+
+class QueryAbandoned(Exception):
+    """The client that asked for a query disconnected before it finished."""

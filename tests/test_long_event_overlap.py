@@ -23,6 +23,7 @@ def long_client(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "aw_datastore.storages.peewee.get_data_dir", lambda _: str(tmp_path)
     )
+    monkeypatch.setattr("aw_server.settings.get_config_dir", lambda _: str(tmp_path))
     app = AWFlask(
         "127.0.0.1",
         testing=True,

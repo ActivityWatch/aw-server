@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from aw_server.config import config_section, default_port
-from aw_server.main import parse_settings
+from aw_server.main import main, parse_settings
 from aw_server.profile import DEFAULT_PROFILE, TESTING_PROFILE, export_profile
 from aw_server.settings import Settings
 
@@ -192,3 +192,68 @@ def test_named_profile_config_is_isolated_from_default(xdg_tmp, monkeypatch):
     assert research_dir != default_dir
     assert "activitywatch-research" in research_dir
     assert "activitywatch-research" not in default_dir
+
+
+class TestSqliteStorageRemoved:
+    """``storage = "sqlite"`` stops with a message instead of failing requests."""
+
+    @pytest.fixture
+    def start(self, xdg_tmp, monkeypatch):
+        """Run main() and return the logged errors; the server must not start."""
+        # aw_server.main is the function; the package re-exports it over the module.
+        module = sys.modules[main.__module__]
+        started, errors = [], []
+        monkeypatch.setattr(module, "setup_logging", lambda *a, **k: None)
+        monkeypatch.setattr(module, "_start", lambda **k: started.append(k))
+        monkeypatch.setattr(module.logger, "error", errors.append)
+
+        def run(*args):
+            monkeypatch.setattr(sys, "argv", ["aw-server", *args])
+            with pytest.raises(SystemExit) as e:
+                main()
+            assert e.value.code == 1
+            assert not started
+            return "\n".join(errors)
+
+        return run
+
+    def test_config_names_the_files_and_leaves_them_alone(self, xdg_tmp, start):
+        config = xdg_tmp / "config" / "activitywatch" / "aw-server" / "aw-server.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[server]\nstorage = "sqlite"\n')
+        data = xdg_tmp / "data" / "activitywatch" / "aw-server"
+        data.mkdir(parents=True)
+        names = ["peewee-sqlite.v2.db", "sqlite.v1.db"]
+        for name in names:
+            (data / name).write_text("untouched")
+
+        message = start()
+
+        for path in [config, *(data / name for name in names)]:
+            assert str(path) in message
+        assert sorted(p.name for p in data.iterdir()) == names
+        assert all((data / name).read_text() == "untouched" for name in names)
+
+    def test_flag_without_old_files_creates_none(self, xdg_tmp, start):
+        message = start("--storage", "sqlite")
+        assert 'storage = "peewee"' in message
+        assert "v1.db" not in message
+        assert not list(xdg_tmp.rglob("*.db"))
+
+    def test_legacy_testing_file_is_found(self, xdg_tmp, start):
+        _plant_legacy_testing_db(xdg_tmp)
+        data = xdg_tmp / "data" / "activitywatch" / "aw-server"
+        (data / "sqlite-testing.v1.db").touch()
+        message = start("--testing", "--storage", "sqlite")
+        assert str(data / "sqlite-testing.v1.db") in message
+
+    def test_message_names_the_section_that_is_read(self, xdg_tmp, start):
+        _plant_legacy_testing_db(xdg_tmp)
+        message = start("--testing", "--storage", "sqlite")
+        assert "under [server-testing]" in message
+
+    def test_lookup_does_not_need_the_removed_entry(self, xdg_tmp, start, monkeypatch):
+        """aw-core may drop "sqlite"; the user still gets the message."""
+        module = sys.modules[main.__module__]
+        monkeypatch.setattr(module, "get_storage_methods", lambda: {"peewee": object})
+        assert 'storage = "peewee"' in start("--storage", "sqlite")

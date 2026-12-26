@@ -1,6 +1,8 @@
 import logging
+import os
 import sys
 
+from aw_core.dirs import get_config_dir, get_data_dir, legacy_testing_suffix
 from aw_core.log import setup_logging
 from aw_datastore import get_storage_methods
 
@@ -32,6 +34,36 @@ def _coerce_api_key(raw: object) -> str:
     return ""
 
 
+def _sqlite_removed_message(testing: bool, section: str = "server") -> str:
+    """Tell somebody who still has ``storage = "sqlite"`` where their data is.
+
+    Since v0.12.2 every request failed with that storage method, so there is
+    nothing newer than what these files hold.
+    """
+    suffix = legacy_testing_suffix(testing)
+    data_dir = get_data_dir("aw-server")
+    sqlite_file = os.path.join(data_dir, f"sqlite{suffix}.v1.db")
+    peewee_file = os.path.join(data_dir, f"peewee-sqlite{suffix}.v2.db")
+    config_file = os.path.join(get_config_dir("aw-server"), "aw-server.toml")
+
+    lines = [
+        'The storage method "sqlite" has been removed. It has not recorded '
+        "anything since ActivityWatch v0.12.2. None of your data was deleted.",
+        f'To start recording again, set storage = "peewee" under [{section}] '
+        f"in {config_file} (or drop --storage sqlite).",
+    ]
+    if os.path.isfile(peewee_file):
+        lines.append(f'Events recorded with "peewee" are in {peewee_file}')
+    if os.path.isfile(sqlite_file):
+        lines.append(
+            'Events recorded with "sqlite" (v0.12.1 or older) are in '
+            f"{sqlite_file} and won't show up by themselves. "
+            "How to add them to your history: "
+            "https://docs.activitywatch.net/en/latest/migrating.html"
+        )
+    return "\n".join(lines)
+
+
 def main():
     """Called from the executable and __main__.py"""
 
@@ -50,6 +82,11 @@ def main():
         log_stderr=True,
         log_file=True,
     )
+
+    if settings.storage == "sqlite":
+        # Logged rather than printed: aw-qt shows the log when a module stops.
+        logger.error(_sqlite_removed_message(settings.testing, settings.section))
+        sys.exit(1)
 
     logger.info(f"Using storage method: {settings.storage}")
 
@@ -110,7 +147,7 @@ def parse_settings():
     parser.add_argument(
         "--storage",
         dest="storage",
-        help="The method to use for storing data. Some methods (such as MongoDB) require specific Python packages to be available (in the MongoDB case: pymongo)",
+        help="The method to use for storing data: peewee (the default) or memory (nothing is saved, useful in testing)",
     )
     parser.add_argument(
         "--cors-origins",
@@ -163,6 +200,7 @@ def parse_settings():
     )
     settings.profile = profile
     settings.testing = testing
+    settings.section = section
 
     """ If a argument is not none, override the config value """
     for key, value in vars(args).items():
@@ -178,8 +216,13 @@ def parse_settings():
 
     settings.cors_origins = [o for o in settings.cors_origins.split(",") if o]
 
-    storage_methods = get_storage_methods()
-    storage_method = storage_methods[settings.storage]
+    # main() explains a removed option; the lookup must not fail first, also
+    # once aw-core drops its "sqlite" entry.
+    storage_method = (
+        None
+        if settings.storage == "sqlite"
+        else get_storage_methods()[settings.storage]
+    )
 
     return settings, storage_method
 

@@ -1,5 +1,6 @@
 import logging
 import os
+import socketserver
 import sys
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -15,6 +16,7 @@ from flask import (
     send_from_directory,
 )
 from flask_cors import CORS
+from werkzeug.serving import BaseWSGIServer
 
 from . import auth, extension_cors, rest
 from .api import DEFAULT_QUERY_MAX_EVENTS, ServerAPI
@@ -161,6 +163,22 @@ def _config_cors(cors_origins: List[str], testing: bool):
     # Narrow the moz-extension wildcard to only the endpoints aw-watcher-web needs.
     # See aw_server/extension_cors.py and ActivityWatch/aw-server-rust#637.
     extension_cors.register(current_app._get_current_object(), user_origins)
+
+
+def _bind_without_name_lookup(server: BaseWSGIServer) -> None:
+    """
+    Bind the port without asking for the name of the address.
+
+    http.server.HTTPServer looks that name up when it binds (socket.getfqdn). Nothing
+    here uses it, and on macOS the answer can take 35 seconds. Until then the server
+    doesn't listen, and the web interface can't be opened.
+    """
+    socketserver.TCPServer.server_bind(server)
+    host, port = server.server_address[:2]
+    server.server_name, server.server_port = str(host), port
+
+
+BaseWSGIServer.server_bind = _bind_without_name_lookup  # type: ignore[assignment,method-assign]
 
 
 # Only to be called from aw_server.main function!

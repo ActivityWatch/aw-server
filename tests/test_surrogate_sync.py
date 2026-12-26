@@ -313,3 +313,54 @@ def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
         assert len(value) == 1
         value = value[0]
     assert value == "ordinary text"
+
+
+def test_valid_non_bmp_skips_repair_fast_path(app, monkeypatch):
+    from aw_server import surrogates
+
+    def fail_if_called(_obj):
+        raise AssertionError("repair_surrogates must not run on valid non-BMP text")
+
+    monkeypatch.setattr(surrogates, "repair_surrogates", fail_if_called)
+
+    payload = {
+        "emoji": "🎉 party 🚀 𝐬𝐬",
+        "hangul": "\ud55c\uae00",
+        "literal_escape": r"\ud835",
+    }
+    encoded_restx = json.dumps(payload, cls=surrogates.SurrogateSafeJSONEncoder)
+    assert json.loads(encoded_restx) == payload
+
+    encoded_flask = app.json.dumps(payload)
+    assert json.loads(encoded_flask) == payload
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("\ud835", REPLACEMENT),
+        ("\udc1c", REPLACEMENT),
+        ("\\ud83d\ude80", f"\\ud83d{REPLACEMENT}"),
+        ("\ud83d\\ude80", f"{REPLACEMENT}\\ude80"),
+        ("\ud83d\ud83d\ude80", f"{REPLACEMENT}🚀"),
+        ("\ud83d\ude80\ude80", f"🚀{REPLACEMENT}"),
+    ],
+)
+def test_unpaired_surrogate_escapes_still_repaired(raw, expected):
+    from aw_server.surrogates import SurrogateSafeJSONEncoder, may_hold_surrogate
+
+    dumped = json.dumps({"title": raw})
+    assert may_hold_surrogate(dumped) is True
+    encoded = json.dumps({"title": raw}, cls=SurrogateSafeJSONEncoder)
+    assert json.loads(encoded) == {"title": expected}
+
+
+def test_may_hold_surrogate_ensure_ascii_false():
+    from aw_server.surrogates import may_hold_surrogate
+
+    assert may_hold_surrogate(json.dumps("🚀", ensure_ascii=False)) is False
+    assert may_hold_surrogate(json.dumps("x \ud835", ensure_ascii=False)) is True
+    assert (
+        may_hold_surrogate(json.dumps("\\ud83d\\ude80\ud835", ensure_ascii=False))
+        is True
+    )

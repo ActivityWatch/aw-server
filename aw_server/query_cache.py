@@ -2,7 +2,7 @@
 
 Clients such as aw-webui split long views (Year, All time) into one request per
 day, and every page load recomputes all of them. Past days rarely change, so we
-keep their results, keyed by (query text, timeperiod).
+keep their results, keyed by (query text, query name, timeperiod).
 
 Correctness rests on invalidation, not on "the past never changes":
 
@@ -28,6 +28,7 @@ the database file directly while the server was stopped).
 import hashlib
 import json
 import logging
+import re
 import threading
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
@@ -39,6 +40,10 @@ _MIN = datetime.min.replace(tzinfo=timezone.utc)
 _MAX = datetime.max.replace(tzinfo=timezone.utc)
 
 TimeRange = Tuple[datetime, datetime]
+
+# A statement (at the start of the query or after a ';') assigning STARTTIME or
+# ENDTIME. See QueryCache.reads_outside_period.
+_PERIOD_ASSIGNMENT = re.compile(r"(?:^|;)\s*(?:STARTTIME|ENDTIME)\s*=")
 
 
 def _utc(dt: datetime) -> datetime:
@@ -93,12 +98,24 @@ class QueryCache:
         self.misses = 0
 
     @staticmethod
-    def key(query: str, period: TimeRange) -> str:
-        # Exact query text: whitespace can be significant inside string literals.
-        raw = json.dumps(
-            [query, _utc(period[0]).isoformat(), _utc(period[1]).isoformat()]
-        )
+    def key(query: str, period: TimeRange, name: str = "") -> str:
+        # Everything the query can read besides the datastore: its exact text
+        # (whitespace can be significant inside string literals), NAME, and
+        # STARTTIME/ENDTIME, which keep the offset the client sent, so periods
+        # are not normalized to UTC here.
+        raw = json.dumps([query, name, period[0].isoformat(), period[1].isoformat()])
         return hashlib.sha256(raw.encode()).hexdigest()
+
+    @staticmethod
+    def reads_outside_period(query: str) -> bool:
+        """Whether the query reassigns STARTTIME or ENDTIME.
+
+        Such a query can read events outside its declared period, so writes
+        there would not invalidate its cached result. A statement assigns the
+        name before its first ``=``. This may also match inside a string
+        literal, which only means the query isn't cached.
+        """
+        return _PERIOD_ASSIGNMENT.search(query) is not None
 
     def cacheable(self, period: TimeRange, now: Optional[datetime] = None) -> bool:
         now = now or datetime.now(timezone.utc)

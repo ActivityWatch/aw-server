@@ -151,3 +151,17 @@ def test_nonfinite_numbers_are_not_trusted_as_numbers(value):
     event.data = value
     cell = list(csv.reader(events_to_csv([event])))[1][3]
     assert not cell.startswith(("-", "="))
+
+
+def test_mixed_unicode_and_negative_numbers_stream_as_utf8():
+    event = Event(
+        timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        data={"integer": -5, "decimal": -1.5, "title": "café\ud800"},
+    )
+    text = b"".join(line.encode("utf-8") for line in events_to_csv([event])).decode(
+        "utf-8"
+    )
+    row = next(csv.DictReader(io.StringIO(text)))
+    assert row["integer"] == "-5"
+    assert row["decimal"] == "-1.5"
+    assert row["title"] == "café?"

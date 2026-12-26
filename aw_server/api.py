@@ -252,7 +252,19 @@ class ServerAPI:
             exported_buckets[bid] = self.export_bucket(bid)
         return exported_buckets
 
-    def stream_export(self, bucket_id=None):
+    def stream_export(
+        self,
+        bucket_id: Optional[str] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> Iterator[str]:
+        """Stream one bucket, or all of them, as JSON.
+
+        With `start` or `end`, the events are those `get_events` returns for that
+        range: the ones overlapping it, which only the peewee storage (the
+        default) also cuts to it.
+        """
+
         # Validate before returning the generator so a missing bucket is a 404,
         # not an exception after the HTTP response has started.
         if bucket_id is not None:
@@ -268,6 +280,12 @@ class ServerAPI:
         except ValueError as e:
             raise BadRequest("InvalidExport", str(e)) from e
 
+        def events_of(bid: str) -> Iterator[Event]:
+            if start is None and end is None:
+                yield from self.db[bid].iter_events()
+            else:
+                yield from self.db[bid].get(-1, start, end)
+
         def generate():
             yield '{"buckets":{'
             for index, (bid, metadata) in enumerate(buckets.items()):
@@ -277,7 +295,7 @@ class ServerAPI:
                 yield json.dumps(metadata, cls=SurrogateSafeJSONEncoder)[
                     :-1
                 ] + ',"events":['
-                with closing(self.db[bid].iter_events()) as events:
+                with closing(events_of(bid)) as events:
                     for event_index, event in enumerate(events):
                         if event_index:
                             yield ","
@@ -770,10 +788,14 @@ class ServerAPI:
             db: Any = _EventBudget(
                 self.db, self.query_max_events, period, check_abandoned
             )
-            if qc is None or not qc.cacheable(period):
+            if (
+                qc is None
+                or not qc.cacheable(period)
+                or QueryCache.reads_outside_period(query)
+            ):
                 result.append(query2.query(name, query, starttime, endtime, db))
                 continue
-            key = QueryCache.key(query, period)
+            key = QueryCache.key(query, period, name)
             cached = qc.get(key)
             if cached is not None:
                 result.append(cached)
@@ -787,11 +809,20 @@ class ServerAPI:
     # TODO: Right now the log format on disk has to be JSON, this is hard to read by humans...
     def get_log(self):
         """Get the server log in json format"""
+        log_path = get_log_file_path()
+        if not log_path or not Path(log_path).exists():
+            return []
         payload = []
-        with open(get_log_file_path()) as log_file:
+        with open(log_path, encoding="utf-8", errors="replace") as log_file:
             for line in log_file.readlines()[::-1]:
-                payload.append(json.loads(line))
-        return payload, 200
+                stripped = line.rstrip("\r\n")
+                if not stripped:
+                    continue
+                try:
+                    payload.append(json.loads(stripped))
+                except json.JSONDecodeError:
+                    payload.append({"message": stripped})
+        return payload
 
     def get_setting(self, key):
         """Get a setting"""

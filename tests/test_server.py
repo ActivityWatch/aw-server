@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import logging
+import math
 import random
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ from werkzeug.http import parse_options_header
 
 from aw_server.exceptions import NotFound
 from aw_server.server import _start
+from aw_server.surrogates import SurrogateSafeJSONEncoder
 
 
 @pytest.fixture()
@@ -605,6 +607,42 @@ def test_export_attachment_filename(flask_client, bucket_id, safe_id, format):
         assert deleted.status_code == 200
 
 
+def test_json_export_of_a_range(flask_client, bucket):
+    events = [
+        {"timestamp": timestamp, "duration": duration, "data": {"app": app}}
+        for timestamp, duration, app in [
+            ("2026-10-05T23:00:00+00:00", 7200, "over midnight"),
+            ("2026-10-06T12:00:00+00:00", 60, "noon"),
+            ("2026-10-07T01:00:00+00:00", 60, "next day"),
+        ]
+    ]
+    r = flask_client.post(f"/api/0/buckets/{bucket}/events", json=events)
+    assert r.status_code == 200
+
+    start, end = "2026-10-06T00:00:00Z", "2026-10-07T00:00:00Z"
+    for args, apps in [
+        ({}, ["next day", "noon", "over midnight"]),
+        ({"start": start}, ["next day", "noon", "over midnight"]),
+        ({"end": end}, ["noon", "over midnight"]),
+        ({"start": start, "end": end}, ["noon", "over midnight"]),
+        ({"start": end}, ["next day"]),
+    ]:
+        same = flask_client.get(f"/api/0/buckets/{bucket}/events", query_string=args)
+        expected = [{**event, "id": None} for event in same.json]
+        assert [event["data"]["app"] for event in expected] == apps
+        for route in (f"/api/0/buckets/{bucket}/export", "/api/0/export"):
+            r = flask_client.get(route, query_string=args)
+            assert r.status_code == 200
+            exported = r.json["buckets"][bucket]["events"]
+            assert [{**event, "id": None} for event in exported] == expected
+
+    for route in (f"/api/0/buckets/{bucket}/export", "/api/0/export"):
+        assert flask_client.get(f"{route}?start=notadate").status_code == 400
+        assert flask_client.get(f"{route}?end=notadate").status_code == 400
+    r = flask_client.get(f"/api/0/buckets/missing/export?start={start}")
+    assert r.status_code == 404
+
+
 def test_export_all_attachment_filename(flask_client):
     response = flask_client.get("/api/0/export")
     assert response.status_code == 200
@@ -735,3 +773,78 @@ def test_start_logs_bind_failure(monkeypatch, caplog):
         _start(None, "127.0.0.1", 5600)
 
     assert "could not bind to 127.0.0.1:5600" in caplog.text
+
+
+def _strict_json(response):
+    """Parse a response like a strict decoder, which rejects NaN and Infinity."""
+
+    def reject(constant):
+        raise AssertionError(f"{constant} is not valid JSON")
+
+    assert response.status_code == 200, response.data
+    return json.loads(response.data, parse_constant=reject)
+
+
+def test_stored_nonfinite_numbers_are_served_as_null(app, flask_client):
+    """Older versions stored NaN/Infinity, and imports still can. One such event
+    must not make the whole response invalid (ActivityWatch/aw-server#246)."""
+    bucket_id = "test-nonfinite"
+    base = f"/api/0/buckets/{bucket_id}"
+    ts = "2026-01-01T00:00:00+00:00"
+    data = {"temp": float("nan"), "l": [float("inf"), {"x": -float("inf")}, 1.5]}
+    # A lone surrogate in the same event needs its own repair
+    bad = {"timestamp": ts, "duration": 1, "data": {**data, "title": "\ud800"}}
+    good = {"timestamp": "2026-01-01T00:01:00+00:00", "duration": 1, "data": {"n": 1}}
+    expected = [
+        {"n": 1},
+        {"temp": None, "l": [None, {"x": None}, 1.5], "title": "\ufffd"},
+    ]
+    bucket = {
+        "id": bucket_id,
+        "type": "test",
+        "client": "test",
+        "hostname": "test",
+        "created": ts,
+        "events": [bad, good],
+    }
+    # Not json=, which would send null: the test client uses the app's encoder
+    r = flask_client.post(
+        "/api/0/import",
+        data=json.dumps({"buckets": {bucket_id: bucket}}),
+        content_type="application/json",
+    )
+    assert r.status_code == 200, r.data
+    try:
+        events = _strict_json(flask_client.get(f"{base}/events"))
+        assert [e["data"] for e in events] == expected
+
+        one = _strict_json(flask_client.get(f"{base}/events/{events[1]['id']}"))
+        assert one["data"] == expected[1]
+
+        for path in ("/api/0/export", f"{base}/export"):
+            exported = _strict_json(flask_client.get(path))["buckets"][bucket_id]
+            by_time = sorted(exported["events"], key=lambda e: e["timestamp"])
+            assert [e["data"] for e in by_time] == expected[::-1]
+
+        query = {
+            "timeperiods": ["2026-01-01T00:00:00+00:00/2026-01-02T00:00:00+00:00"],
+            "query": [f'RETURN = query_bucket("{bucket_id}");'],
+        }
+        (result,) = _strict_json(flask_client.post("/api/0/query/", json=query))
+        assert [e["data"] for e in result] == expected
+
+        # Serving must not change what is stored
+        stored = app.api.db[bucket_id].get(-1)[1].data["temp"]
+        assert math.isnan(stored)
+    finally:
+        flask_client.delete(base)
+
+
+def test_nonfinite_number_beside_deep_nesting_is_served_as_null():
+    # As deep as repair_surrogates accepts on Python before 3.12, where a
+    # comprehension would add a frame per level
+    nested = [float("nan")]
+    for _ in range(600):
+        nested = [nested]
+    dumped = json.dumps(nested, cls=SurrogateSafeJSONEncoder)
+    assert dumped == "[" * 601 + "null" + "]" * 601

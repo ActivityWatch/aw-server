@@ -1,5 +1,7 @@
 """Malformed client input must be rejected with 400 and a JSON message, not 500."""
 
+import json
+
 import pytest
 
 BUCKET = "test-input-validation"
@@ -58,6 +60,30 @@ def test_heartbeat_bad_pulsetime(flask_client, bucket):
     )
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("route", ["events", "batch", "heartbeat?pulsetime=1"])
+def test_nonfinite_event_data_rejected_before_write(flask_client, bucket, value, route):
+    base = f"/api/0/buckets/{bucket}"
+    valid = {"timestamp": TS, "duration": 0, "data": {"temp": 1.5}}
+    invalid = dict(valid, data={"readings": [{"temp": value}]})
+    path, body = ("events", [valid, invalid]) if route == "batch" else (route, invalid)
+    # Not json=, which would send null: the test client uses the app's encoder
+    response = flask_client.post(
+        f"{base}/{path}", data=json.dumps(body), content_type="application/json"
+    )
+
+    assert_bad_request(response, "data")
+    assert flask_client.get(f"{base}/events").json == []
+
+
+def test_finite_event_data_round_trip(flask_client, bucket):
+    url = f"/api/0/buckets/{bucket}/events"
+    data = {"readings": [1.25, -3, None, "NaN", "Infinity", True]}
+    event = {"timestamp": TS, "duration": 0, "data": data}
+    assert flask_client.post(url, json=event).status_code == 200
+    assert flask_client.get(url).json[0]["data"] == data
+
+
 BAD_EVENTS = [
     ({"timestamp": "not-a-date", "duration": 0, "data": {}}, "not-a-date"),
     ({"timestamp": TS, "duration": "abc", "data": {}}, "duration"),
@@ -104,6 +130,29 @@ def test_create_bucket_missing_fields(flask_client, body, expect):
     assert (
         flask_client.get("/api/0/buckets/test-input-validation-missing").status_code
         == 404
+    )
+
+
+def test_update_bucket_preserves_omitted_fields(flask_client, bucket):
+    url = f"/api/0/buckets/{bucket}"
+    before = flask_client.get(url)
+    assert before.status_code == 200
+
+    update = {"updated": True}
+    response = flask_client.put(url, json={"data": update})
+    assert response.status_code == 200, response.data
+
+    after = flask_client.get(url)
+    assert after.status_code == 200
+    assert after.json["data"] == update
+    for field in ("type", "client", "hostname"):
+        assert after.json[field] == before.json[field]
+
+
+@pytest.mark.parametrize("body", [[], "not an object"])
+def test_update_bucket_rejects_non_object_body(flask_client, bucket, body):
+    assert_bad_request(
+        flask_client.put(f"/api/0/buckets/{bucket}", json=body), "JSON object"
     )
 
 

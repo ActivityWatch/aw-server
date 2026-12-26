@@ -19,7 +19,12 @@ from flask_cors import CORS
 from . import auth, extension_cors, rest
 from .api import DEFAULT_QUERY_MAX_EVENTS, ServerAPI
 from .custom_static import get_custom_static_blueprint
-from .surrogates import SurrogateSafeJSONEncoder, may_hold_surrogate, repair_surrogates
+from .surrogates import (
+    SurrogateSafeJSONEncoder,
+    may_hold_surrogate,
+    null_nonfinite,
+    repair_surrogates,
+)
 from .log import FlaskLogHandler
 
 logger = logging.getLogger(__name__)
@@ -110,7 +115,12 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
         return super().default(obj)
 
     def dumps(self, obj: Any, **kwargs: Any) -> str:
-        dumped = super().dumps(obj, **kwargs)
+        kwargs["allow_nan"] = False
+        try:
+            dumped = super().dumps(obj, **kwargs)
+        except ValueError:  # NaN or Infinity
+            obj = null_nonfinite(obj)
+            dumped = super().dumps(obj, **kwargs)
         if not may_hold_surrogate(dumped):
             return dumped
         return super().dumps(repair_surrogates(obj), **kwargs)

@@ -106,6 +106,7 @@ class TestSettingsFilename:
 
 class TestParseSettings:
     def test_testing_flag_selects_testing_port(self, xdg_tmp, monkeypatch):
+        monkeypatch.setenv("AW_PROFILE", "research")
         monkeypatch.setattr(sys, "argv", ["aw-server", "--testing"])
         settings, _storage = parse_settings()
         assert settings.testing is True
@@ -120,9 +121,11 @@ class TestParseSettings:
         assert settings.profile == TESTING_PROFILE
         assert settings.port == 5666
 
-    def test_default_keeps_port_5600_and_unsets_env(self, xdg_tmp, monkeypatch):
-        monkeypatch.setenv("AW_PROFILE", "research")
-        monkeypatch.setattr(sys, "argv", ["aw-server"])
+    @pytest.mark.parametrize("args", [[], ["--profile", "default"]])
+    def test_default_keeps_port_5600_and_unsets_env(self, xdg_tmp, monkeypatch, args):
+        if args:
+            monkeypatch.setenv("AW_PROFILE", "research")
+        monkeypatch.setattr(sys, "argv", ["aw-server", *args])
         settings, _storage = parse_settings()
         assert settings.testing is False
         assert settings.profile == DEFAULT_PROFILE
@@ -139,8 +142,9 @@ class TestParseSettings:
         assert settings.port == 5600
         assert os.environ["AW_PROFILE"] == "research"
 
+    @pytest.mark.parametrize("args", [[], ["--profile", "research"]])
     def test_isolated_named_profile_reads_server_section_port(
-        self, xdg_tmp, monkeypatch
+        self, xdg_tmp, monkeypatch, args
     ):
         import aw_core.dirs as aw_dirs
 
@@ -150,8 +154,9 @@ class TestParseSettings:
             '[server]\nhost = "localhost"\nport = "5667"\n'
             'storage = "peewee"\ncors_origins = ""\n[server.custom_static]\n'
         )
-        monkeypatch.setattr(sys, "argv", ["aw-server", "--profile", "research"])
+        monkeypatch.setattr(sys, "argv", ["aw-server", *args])
         settings, _storage = parse_settings()
+        assert settings.profile == "research"
         assert settings.port == 5667
 
     def test_cli_port_override(self, xdg_tmp, monkeypatch):

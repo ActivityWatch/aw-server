@@ -254,6 +254,21 @@ def test_colliding_repaired_keys_are_rejected(flask_client, bucket, endpoint, ke
 
 @pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
 @pytest.mark.parametrize("ids", [("\ud800", "�"), ("�", "\ud800")])
+def test_bucket_listing_never_invents_a_bucket_id(
+    app, flask_client, isolated_api, monkeypatch, ids
+):
+    # Only field names inside event data are renamed. A bucket map key that
+    # clashes must not become "\ufffd (2)": no bucket has that ID.
+    monkeypatch.setattr(app, "api", isolated_api)
+    for bid in ids:
+        isolated_api.create_bucket(bid, "test", "currentwindow", "test")
+    r = flask_client.get("/api/0/buckets/")
+    assert r.status_code != 200, r.data
+    assert b"(2)" not in r.data
+
+
+@pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
+@pytest.mark.parametrize("ids", [("\ud800", "�"), ("�", "\ud800")])
 def test_streamed_export_rejects_colliding_bucket_ids(
     app, flask_client, isolated_api, monkeypatch, ids
 ):

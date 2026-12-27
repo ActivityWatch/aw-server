@@ -57,20 +57,57 @@ def test_heartbeats(isolated_api):
     assert _titles(isolated_api) == KEPT
 
 
+def _heartbeat(api, seconds, title="a.py"):
+    event = _event(title, seconds)
+    event.duration = 0
+    api.heartbeat(BUCKET, event, 10)
+
+
+def _stored_seconds(api):
+    """Start and duration of the stored events"""
+    return sorted(
+        ((e["timestamp"] - NOW).total_seconds(), e["duration"].total_seconds())
+        for e in api.db[BUCKET].get()
+    )
+
+
 def test_dropped_heartbeats_leave_a_gap(isolated_api):
     _create_bucket(isolated_api)
     isolated_api.set_setting("privacy_filters", [DROP])
-    titles = ["a.py", "a.py", "News - Private Browsing", "a.py", "a.py"]
-    for i, title in enumerate(titles):
-        event = _event(title, 3 * i)
-        event.duration = 0
-        isolated_api.heartbeat(BUCKET, event, 10)
-    stored = [
-        ((e["timestamp"] - NOW).total_seconds(), e["duration"].total_seconds())
-        for e in isolated_api.db[BUCKET].get()
-    ]
+    _heartbeat(isolated_api, 0)
+    _heartbeat(isolated_api, 3)
+    _heartbeat(isolated_api, 6, "News - Private Browsing")
+    _heartbeat(isolated_api, 9)
+    _heartbeat(isolated_api, 12)
     # Not one event of 12 seconds that covers the private one
-    assert sorted(stored) == [(0, 3), (9, 3)]
+    assert _stored_seconds(isolated_api) == [(0, 3), (9, 3)]
+
+
+def test_gap_survives_a_reconnecting_watcher(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    _heartbeat(isolated_api, 0)
+    _heartbeat(isolated_api, 3, "News - Private Browsing")
+    _create_bucket(isolated_api)  # exists already
+    _heartbeat(isolated_api, 6)
+    assert _stored_seconds(isolated_api) == [(0, 0), (6, 0)]
+
+
+def test_gap_survives_a_failed_insert(isolated_api, monkeypatch):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    _heartbeat(isolated_api, 0)
+    _heartbeat(isolated_api, 3, "News - Private Browsing")
+
+    def disk_full(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(type(isolated_api.db[BUCKET]), "insert", disk_full)
+        with pytest.raises(OSError):
+            _heartbeat(isolated_api, 6)
+    _heartbeat(isolated_api, 9)
+    assert _stored_seconds(isolated_api) == [(0, 0), (9, 0)]
 
 
 @pytest.mark.parametrize("rules", [[REDACT, DROP], [DROP, REDACT]])

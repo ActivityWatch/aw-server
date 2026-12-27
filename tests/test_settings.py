@@ -442,6 +442,25 @@ def test_byte_order_mark_is_not_damage(config_dir):
     assert Settings(testing=True).get("locale") == "en"
 
 
+def test_file_saved_in_the_encoding_of_the_system_is_not_damage(
+    config_dir, monkeypatch
+):
+    monkeypatch.setattr("locale.getpreferredencoding", lambda *_: "cp1252")
+    path = _settings_path(config_dir)
+    path.write_text('{"category": "Café"}', encoding="cp1252")
+    assert Settings(testing=True).get("category") == "Café"
+    assert _dir_entries(config_dir) == [SETTINGS_FILE]
+
+
+def test_file_that_no_encoding_can_read_is_moved_aside(config_dir, monkeypatch):
+    monkeypatch.setattr("locale.getpreferredencoding", lambda *_: "utf-8")
+    path = _settings_path(config_dir)
+    path.write_bytes(b'{"category": "Caf\xe9"}')
+    assert Settings(testing=True).get("") == {}
+    backups = list(config_dir.glob(SETTINGS_FILE + ".corrupt-*"))
+    assert [p.read_bytes() for p in backups] == [b'{"category": "Caf\xe9"}']
+
+
 def _last_good_path(config_dir):
     return config_dir / (SETTINGS_FILE + ".last-good")
 

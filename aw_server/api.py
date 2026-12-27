@@ -667,10 +667,13 @@ class ServerAPI:
         Inspired by: https://wakatime.com/developers#heartbeats
 
         A heartbeat dropped by the user's privacy filters is returned as it came,
-        and not stored.
+        and not stored. The next one starts a new event, so that the time of the
+        dropped one isn't counted for what was there before.
         """
         filtered = self.privacy_filter.apply(bucket_id, heartbeat)
         if filtered is None:
+            # None: known to have nothing to merge into
+            self.last_event[bucket_id] = None
             return heartbeat
         heartbeat = filtered
 
@@ -743,7 +746,7 @@ class ServerAPI:
                 )
         else:
             logger.info(
-                "Received heartbeat, but bucket was previously empty, inserting as new event. (bucket: %s)",
+                "Received heartbeat with no event to merge into, inserting as new event. (bucket: %s)",
                 bucket_id,
             )
 

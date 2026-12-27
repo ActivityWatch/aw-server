@@ -57,6 +57,36 @@ def test_heartbeats(isolated_api):
     assert _titles(isolated_api) == KEPT
 
 
+def test_dropped_heartbeats_leave_a_gap(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    titles = ["a.py", "a.py", "News - Private Browsing", "a.py", "a.py"]
+    for i, title in enumerate(titles):
+        event = _event(title, 3 * i)
+        event.duration = 0
+        isolated_api.heartbeat(BUCKET, event, 10)
+    stored = [
+        ((e["timestamp"] - NOW).total_seconds(), e["duration"].total_seconds())
+        for e in isolated_api.db[BUCKET].get()
+    ]
+    # Not one event of 12 seconds that covers the private one
+    assert sorted(stored) == [(0, 3), (9, 3)]
+
+
+@pytest.mark.parametrize("rules", [[REDACT, DROP], [DROP, REDACT]])
+def test_drop_rules_hold_wherever_they_stand(isolated_api, rules):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", rules)
+    isolated_api.create_events(BUCKET, [_event("My Banking - Private Browsing")])
+    assert _titles(isolated_api) == []
+
+
+def test_drop_rule_on_a_replacement():
+    rules = [REDACT, {**DROP, "pattern": "REDACTED"}]
+    privacy_filter = PrivacyFilter(rules, strict=True)
+    assert privacy_filter.apply(BUCKET, _event("My Banking 1234")) is None
+
+
 def test_insert(isolated_api):
     _create_bucket(isolated_api)
     isolated_api.set_setting("privacy_filters", [DROP, REDACT])

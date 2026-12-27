@@ -356,12 +356,13 @@ def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
 
 
 def test_valid_non_bmp_skips_repair_fast_path(app, monkeypatch):
-    from aw_server import surrogates
+    from aw_server import server, surrogates
 
     def fail_if_called(*_args, **_kwargs):
         raise AssertionError("repair_surrogates must not run on valid non-BMP text")
 
     monkeypatch.setattr(surrogates, "repair_surrogates", fail_if_called)
+    monkeypatch.setattr(server, "repair_surrogates", fail_if_called)
 
     payload = {
         "emoji": "🎉 party 🚀 𝐬𝐬",

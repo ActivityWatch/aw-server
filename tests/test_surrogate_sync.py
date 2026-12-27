@@ -420,3 +420,26 @@ def test_may_hold_surrogate_ensure_ascii_false():
         may_hold_surrogate(json.dumps("\\ud83d\\ude80\ud835", ensure_ascii=False))
         is True
     )
+
+
+@pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
+def test_settings_with_clashing_field_names_can_be_saved_and_read(
+    app, flask_client, isolated_api, monkeypatch
+):
+    # The caller is the settings endpoint, whose value has no "data" wrapper.
+    monkeypatch.setattr(app, "api", isolated_api)
+    body = '{"a\\ud800": 1, "a\\ufffd": 2, "nested": [{"b\\udc00": 3, "b\\ufffd": 4}]}'
+    shown = {
+        "a�": 2,
+        "a� (2)": 1,
+        "nested": [{"b�": 4, "b� (2)": 3}],
+    }
+    r = _post_raw(flask_client, "/api/0/settings/example", body)
+    assert r.status_code == 200, r.data
+    assert json.loads(r.data) == shown
+    r = flask_client.get("/api/0/settings/example")
+    assert r.status_code == 200, r.data
+    assert json.loads(r.data) == shown
+    r = flask_client.get("/api/0/settings")
+    assert r.status_code == 200, r.data
+    assert json.loads(r.data)["example"] == shown

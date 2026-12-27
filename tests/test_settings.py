@@ -39,7 +39,10 @@ def _write_initial(config_dir, data=None):
 
 
 def _dir_entries(config_dir):
-    return sorted(p.name for p in config_dir.iterdir())
+    # Without the copy of the last good settings, which has tests of its own.
+    return sorted(
+        p.name for p in config_dir.iterdir() if p.name != SETTINGS_FILE + ".last-good"
+    )
 
 
 def _partial_dump(obj, fp, **kwargs):
@@ -437,3 +440,93 @@ def test_byte_order_mark_is_not_damage(config_dir):
     path = _settings_path(config_dir)
     path.write_text('{"locale": "en"}', encoding="utf-8-sig")
     assert Settings(testing=True).get("locale") == "en"
+
+
+def _last_good_path(config_dir):
+    return config_dir / (SETTINGS_FILE + ".last-good")
+
+
+@pytest.mark.parametrize("contents", ["", '{"locale": "en"', "null", "[1, 2]"])
+def test_damaged_settings_come_back_from_the_last_good_copy(
+    config_dir, contents, caplog
+):
+    path = _settings_path(config_dir)
+    settings = Settings(testing=True)
+    settings.set("locale", "sv")
+    settings.set("theme", "dark")
+    path.write_text(contents, encoding="utf-8")
+
+    with caplog.at_level(logging.ERROR):
+        settings = Settings(testing=True)
+
+    expected = {"locale": "sv", "theme": "dark"}
+    assert settings.get("") == expected
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
+    backups = list(config_dir.glob(SETTINGS_FILE + ".corrupt-*"))
+    assert [p.read_text(encoding="utf-8") for p in backups] == [contents]
+    assert "restored the last good settings" in caplog.text
+
+
+def test_settings_from_before_the_copy_existed_are_copied_at_start(config_dir):
+    path = _write_initial(config_dir)
+    Settings(testing=True)
+    path.write_text("{", encoding="utf-8")
+    assert Settings(testing=True).get("locale") == "en"
+
+
+def test_removed_setting_does_not_come_back_from_the_copy(config_dir):
+    path = _write_initial(config_dir)
+    settings = Settings(testing=True)
+    settings.set("locale", None)
+    path.write_text("{", encoding="utf-8")
+    assert Settings(testing=True).get("") == {}
+
+
+def test_deleted_settings_file_still_resets_the_settings(config_dir):
+    path = _write_initial(config_dir)
+    Settings(testing=True)
+    path.unlink()
+    assert Settings(testing=True).get("") == {}
+
+
+def test_damaged_copy_is_ignored(config_dir):
+    path = _write_initial(config_dir)
+    Settings(testing=True)
+    for p in (path, _last_good_path(config_dir)):
+        p.write_text("{", encoding="utf-8")
+    assert Settings(testing=True).get("") == {}
+
+
+def test_failed_copy_does_not_fail_the_save(config_dir, monkeypatch, caplog):
+    path = _write_initial(config_dir)
+    settings = Settings(testing=True)
+    real_replace = os.replace
+
+    def fake_replace(src, dst):
+        if os.fspath(dst).endswith(".last-good"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("os.replace", fake_replace)
+    with caplog.at_level(logging.WARNING):
+        settings.set("locale", "sv")
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "sv"}
+    assert "Could not keep a copy" in caplog.text
+    assert _dir_entries(config_dir) == [SETTINGS_FILE]
+
+
+def test_restore_that_cannot_be_saved_is_tried_again_at_the_next_start(
+    config_dir, monkeypatch
+):
+    path = _write_initial(config_dir)
+    Settings(testing=True)
+    path.write_text("{", encoding="utf-8")
+
+    with monkeypatch.context() as m:
+        m.setattr("json.dump", _partial_dump)
+        assert Settings(testing=True).get("locale") == "en"
+    assert path.read_text(encoding="utf-8") == "{"
+    assert _dir_entries(config_dir) == [SETTINGS_FILE]
+
+    assert Settings(testing=True).get("locale") == "en"
+    assert json.loads(path.read_text(encoding="utf-8")) == {"locale": "en"}

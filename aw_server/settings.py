@@ -1,5 +1,6 @@
 import errno
 import json
+import locale
 import logging
 import os
 import shutil
@@ -56,6 +57,16 @@ def _replace_json(path: Path, data):
         raise
 
 
+def _decode(contents: bytes) -> str:
+    try:
+        # utf-8-sig: some Windows editors put a byte order mark in front.
+        return contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Edited by hand and saved in the system's own encoding, such as cp1252
+        # on Windows. Up to v0.14.6 that was how this file was read.
+        return contents.decode(locale.getpreferredencoding(False))
+
+
 class Settings:
     def __init__(self, testing: bool):
         # Isolated roots (including new-style activitywatch-testing/) use
@@ -83,9 +94,7 @@ class Settings:
             self.data = {}
             return
         try:
-            # utf-8-sig: some Windows editors put a byte order mark in front.
-            with open(self.config_file, encoding="utf-8-sig") as f:
-                data = json.load(f)
+            data = json.loads(_decode(self.config_file.read_bytes()))
         except ValueError as e:
             # Covers json.JSONDecodeError and UnicodeDecodeError.
             self._recover(f"invalid JSON: {e}")

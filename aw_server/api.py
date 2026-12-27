@@ -190,6 +190,10 @@ class ServerAPI:
         self.testing = testing
         self.profile = profile_from_env(testing=testing)
         self.last_event = {}  # type: dict
+        # Buckets whose latest heartbeat was dropped by a privacy filter. Not in
+        # last_event, which other calls clear (watchers create their bucket again
+        # whenever they reconnect).
+        self.dropped_heartbeat: Set[str] = set()
         # Every write below must invalidate the cache (see query_cache.py).
         self.query_cache: Optional[QueryCache] = QueryCache() if query_cache else None
         self._write_lock = threading.RLock()
@@ -667,10 +671,12 @@ class ServerAPI:
         Inspired by: https://wakatime.com/developers#heartbeats
 
         A heartbeat dropped by the user's privacy filters is returned as it came,
-        and not stored.
+        and not stored. The next one starts a new event, so that the time of the
+        dropped one isn't counted for what was there before.
         """
         filtered = self.privacy_filter.apply(bucket_id, heartbeat)
         if filtered is None:
+            self.dropped_heartbeat.add(bucket_id)
             return heartbeat
         heartbeat = filtered
 
@@ -684,7 +690,9 @@ class ServerAPI:
         )
 
         last_event = None
-        if bucket_id not in self.last_event:
+        if bucket_id in self.dropped_heartbeat:
+            pass  # never merges
+        elif bucket_id not in self.last_event:
             last_events = self.db[bucket_id].get(limit=1)
             if len(last_events) > 0:
                 last_event = last_events[0]
@@ -743,7 +751,7 @@ class ServerAPI:
                 )
         else:
             logger.info(
-                "Received heartbeat, but bucket was previously empty, inserting as new event. (bucket: %s)",
+                "Received heartbeat with no event to merge into, inserting as new event. (bucket: %s)",
                 bucket_id,
             )
 
@@ -756,6 +764,7 @@ class ServerAPI:
         # sorts last by timestamp and can overwrite a newer event.
         stored = inserted if inserted is not None else heartbeat
         self.last_event[bucket_id] = stored
+        self.dropped_heartbeat.discard(bucket_id)
         return stored
 
     def query2(

@@ -52,6 +52,12 @@ def _parse_rule(rule: Any) -> Optional[_Rule]:
     return _Rule(pattern, rule["field"].split("."), bucket_prefix or "", replacement)
 
 
+def _matches(rule: _Rule, data: Any) -> bool:
+    for key in rule.path:
+        data = data.get(key) if isinstance(data, dict) else None
+    return isinstance(data, str) and rule.pattern.search(data) is not None
+
+
 class PrivacyFilter:
     def __init__(self, setting: Any, strict: bool = False) -> None:
         """
@@ -80,19 +86,18 @@ class PrivacyFilter:
 
     def apply(self, bucket_id: str, event: Event) -> Optional[Event]:
         """Returns None if the event should be dropped. Never changes `event`."""
-        for rule in self._rules:
-            if not bucket_id.startswith(rule.bucket_prefix):
-                continue
-            *parents, key = rule.path
-            data: Any = event.data
-            for parent in parents:
-                data = data.get(parent) if isinstance(data, dict) else None
-            value = data.get(key) if isinstance(data, dict) else None
-            if not isinstance(value, str) or not rule.pattern.search(value):
+        rules = [r for r in self._rules if bucket_id.startswith(r.bucket_prefix)]
+        # Drop rules see the event as it came in, wherever they stand in the list:
+        # a redact rule before them may hide what they look for.
+        if any(r.replacement is None and _matches(r, event.data) for r in rules):
+            return None
+        for rule in rules:
+            if not _matches(rule, event.data):
                 continue
             if rule.replacement is None:
                 return None
             event = copy.deepcopy(event)
+            *parents, key = rule.path
             data = event.data
             for parent in parents:
                 data = data[parent]

@@ -57,6 +57,73 @@ def test_heartbeats(isolated_api):
     assert _titles(isolated_api) == KEPT
 
 
+def _heartbeat(api, seconds, title="a.py"):
+    event = _event(title, seconds)
+    event.duration = 0
+    api.heartbeat(BUCKET, event, 10)
+
+
+def _stored_seconds(api):
+    """Start and duration of the stored events"""
+    return sorted(
+        ((e["timestamp"] - NOW).total_seconds(), e["duration"].total_seconds())
+        for e in api.db[BUCKET].get()
+    )
+
+
+def test_dropped_heartbeats_leave_a_gap(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    _heartbeat(isolated_api, 0)
+    _heartbeat(isolated_api, 3)
+    _heartbeat(isolated_api, 6, "News - Private Browsing")
+    _heartbeat(isolated_api, 9)
+    _heartbeat(isolated_api, 12)
+    # Not one event of 12 seconds that covers the private one
+    assert _stored_seconds(isolated_api) == [(0, 3), (9, 3)]
+
+
+def test_gap_survives_a_reconnecting_watcher(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    _heartbeat(isolated_api, 0)
+    _heartbeat(isolated_api, 3, "News - Private Browsing")
+    _create_bucket(isolated_api)  # exists already
+    _heartbeat(isolated_api, 6)
+    assert _stored_seconds(isolated_api) == [(0, 0), (6, 0)]
+
+
+def test_gap_survives_a_failed_insert(isolated_api, monkeypatch):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [DROP])
+    _heartbeat(isolated_api, 0)
+    _heartbeat(isolated_api, 3, "News - Private Browsing")
+
+    def disk_full(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(type(isolated_api.db[BUCKET]), "insert", disk_full)
+        with pytest.raises(OSError):
+            _heartbeat(isolated_api, 6)
+    _heartbeat(isolated_api, 9)
+    assert _stored_seconds(isolated_api) == [(0, 0), (9, 0)]
+
+
+@pytest.mark.parametrize("rules", [[REDACT, DROP], [DROP, REDACT]])
+def test_drop_rules_hold_wherever_they_stand(isolated_api, rules):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", rules)
+    isolated_api.create_events(BUCKET, [_event("My Banking - Private Browsing")])
+    assert _titles(isolated_api) == []
+
+
+def test_drop_rule_on_a_replacement():
+    rules = [REDACT, {**DROP, "pattern": "REDACTED"}]
+    privacy_filter = PrivacyFilter(rules, strict=True)
+    assert privacy_filter.apply(BUCKET, _event("My Banking 1234")) is None
+
+
 def test_insert(isolated_api):
     _create_bucket(isolated_api)
     isolated_api.set_setting("privacy_filters", [DROP, REDACT])

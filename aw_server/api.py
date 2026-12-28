@@ -3,7 +3,7 @@ import functools
 import json
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from socket import gethostname
 from contextlib import closing
@@ -15,6 +15,7 @@ from typing import (
     List,
     Optional,
     Set,
+    Tuple,
 )
 from uuid import uuid4
 
@@ -40,11 +41,10 @@ logger = logging.getLogger(__name__)
 
 
 class ImportRollbackError(RuntimeError):
-    """An import failed and rollback could not remove every created bucket.
+    """An import failed and rollback could not undo it for every bucket.
 
-    A distinct type so the REST layer can return the remaining bucket IDs to the
-    client: those buckets are still stored, so a retry would be rejected as a
-    duplicate, and the client needs to know which ones to delete first.
+    A distinct type so the REST layer can return the bucket IDs to the client:
+    those buckets still hold a part of the import.
     """
 
 
@@ -58,6 +58,32 @@ def get_device_id() -> str:
         with open(path, "w") as f:
             f.write(uuid)
         return uuid
+
+
+def _parse_events(events: List[Any]) -> List[Event]:
+    """Events of an import, without the ids they had in another database."""
+    parsed = []
+    for event in events:
+        if isinstance(event, Event):
+            parsed.append(event)
+            continue
+        if not isinstance(event, dict):
+            raise TypeError("Event must be an object")
+        ts = event.get("timestamp")
+        # datetime is what this Python-level API accepts for `created`
+        # and what Event(**e) parses natively; JSON payloads cannot
+        # carry one, so only the other JSON types are a client error.
+        if ts is not None and not isinstance(ts, (str, datetime)):
+            raise ValueError(
+                "Event timestamp must be a string, datetime or null, "
+                f"not {type(ts).__name__!r}"
+            )
+        parsed.append(Event(**{k: v for k, v in event.items() if k != "id"}))
+    return parsed
+
+
+def _event_key(event: Event) -> Tuple[datetime, str]:
+    return event.timestamp, json.dumps(event.data, sort_keys=True)
 
 
 def check_bucket_exists(f):
@@ -330,17 +356,13 @@ class ServerAPI:
 
         return buffered()
 
-    @_serialized
-    def import_bucket(self, bucket_data: Any):
+    def _import_bucket(self, bucket_data: Any, undo: Dict[str, Callable[[], None]]):
+        """Import a new bucket, adding to ``undo`` how to take it back."""
         bucket_id = bucket_data["id"]
         self.last_event.pop(bucket_id, None)
         logger.info(f"Importing bucket {bucket_id}")
 
-        if bucket_id in self.db.buckets():
-            raise ValueError(
-                f"Bucket '{bucket_id}' already exists. Delete it first or rename the bucket before importing."
-            )
-
+        undo[bucket_id] = lambda: self._delete_if_exists(bucket_id)
         try:
             self.db.create_bucket(
                 bucket_id,
@@ -359,27 +381,79 @@ class ServerAPI:
         finally:
             self._invalidate_all()
 
-        # scrub IDs from events
-        # (otherwise causes weird bugs with no events seemingly imported when importing events exported from aw-server-rust, which contains IDs)
-        for event in bucket_data["events"]:
-            if isinstance(event, dict):
-                if "id" in event:
-                    del event["id"]
-                ts = event.get("timestamp")
-                # datetime is what this Python-level API accepts for `created`
-                # and what Event(**e) parses natively; JSON payloads cannot
-                # carry one, so only the other JSON types are a client error.
-                if ts is not None and not isinstance(ts, (str, datetime)):
-                    raise ValueError(
-                        "Event timestamp must be a string, datetime or null, "
-                        f"not {type(ts).__name__!r}"
-                    )
-            else:
-                raise TypeError("Event must be an object")
+        self.create_events(bucket_id, _parse_events(bucket_data["events"]))
 
-        self.create_events(
-            bucket_id,
-            [Event(**e) if isinstance(e, dict) else e for e in bucket_data["events"]],
+    def _delete_if_exists(self, bucket_id: str) -> None:
+        if self.db.has_bucket(bucket_id):
+            self.delete_bucket(bucket_id)
+
+    def _merge_events(
+        self, bucket_id: str, events: List[Event], undo: Dict[str, Callable[[], None]]
+    ) -> None:
+        """Add the events that an existing bucket doesn't have yet.
+
+        This is somebody restoring a backup after a reinstall, when the watchers
+        have already created the buckets, or importing a newer export again.
+
+        An event with the same start and data as a stored one is the same event.
+        If their durations differ, one of them was saved while the event was still
+        growing, so the longer one is kept.
+        """
+        total = len(events)
+        # Not a time span; aw-server-rust leaves them out too.
+        events = [e for e in events if e.duration >= timedelta()]
+        if not events:
+            return
+        self.last_event.pop(bucket_id, None)
+        bucket = self.db[bucket_id]
+        # get() cuts events off at the ends of the range. Starting earlier keeps
+        # such an event from looking like one that starts with the import.
+        start = min(e.timestamp for e in events) - timedelta(seconds=1)
+        end = max(e.timestamp + e.duration for e in events)
+        stored = bucket.get(-1, start, end)
+        stored_ids = {e.id for e in stored}
+        longest: Dict[Any, Event] = {}
+        for e in stored:
+            key = _event_key(e)
+            if key not in longest or longest[key].duration < e.duration:
+                longest[key] = e
+
+        new = []
+        replaced: Dict[Any, Event] = {}
+        for e in events:
+            filtered = self.privacy_filter.apply(bucket_id, e)
+            if filtered is None:
+                continue
+            # The stored event may be older than the privacy rule, or newer
+            keys = {_event_key(e), _event_key(filtered)}
+            same = max(
+                (longest[key] for key in keys if key in longest),
+                key=lambda stored: stored.duration,
+                default=None,
+            )
+            if same is not None:
+                # The database rounds durations
+                if e.duration - same.duration <= timedelta(milliseconds=1):
+                    continue
+                e.id = same.id
+                replaced.setdefault(same.id, same)
+                for key in keys:
+                    longest[key] = e
+            new.append(e)
+
+        def restore():
+            added = [e.id for e in bucket.get(-1, start, end)]
+            self.delete_events(bucket_id, [i for i in added if i not in stored_ids])
+            try:
+                for event_id, event in replaced.items():
+                    bucket.replace(event_id, event)
+            finally:
+                self._invalidate_all()
+
+        undo[bucket_id] = restore
+        self.create_events(bucket_id, new)
+        logger.info(
+            f"Bucket {bucket_id} already exists: added {len(new)} of {total} events"
         )
 
     @_serialized
@@ -408,27 +482,29 @@ class ServerAPI:
                     f"Bucket '{bucket_id}' appears more than once in the import."
                 )
             seen.add(bucket_id)
-            if bucket_id in self.db.buckets():
-                raise ValueError(
-                    f"Bucket '{bucket_id}' already exists. Delete it first or rename the bucket before importing."
-                )
+        undo: Dict[str, Callable[[], None]] = {}
         try:
+            # Existing buckets come last, with their events checked before anything
+            # is written: a broken file then never touches them.
+            existing = {
+                bucket["id"]: _parse_events(bucket["events"])
+                for bucket in buckets.values()
+                if self.db.has_bucket(bucket["id"])
+            }
             for bucket in buckets.values():
-                self.import_bucket(bucket)
+                if bucket["id"] not in existing:
+                    self._import_bucket(bucket, undo)
+            for bucket_id, events in existing.items():
+                self._merge_events(bucket_id, events, undo)
         except Exception as import_error:
-            # None of these buckets existed before (checked above, under the
-            # write lock), so any that exist now were created by this import,
-            # including one whose events failed after the bucket was created.
-            existing = self.db.buckets()
+            # Includes a bucket whose events failed after it was created.
             failed_rollbacks = []
-            for bucket_id in seen:
-                if bucket_id not in existing:
-                    continue
+            for bucket_id, undo_bucket in undo.items():
                 try:
-                    self.delete_bucket(bucket_id)
+                    undo_bucket()
                 except Exception:
                     # Keep rolling back the remaining buckets, but record the
-                    # failure: a bucket left behind must not be reported as a
+                    # failure: what is left behind must not be reported as a
                     # clean partial import.
                     logger.exception(
                         "Failed to roll back bucket '%s' after a failed import",
@@ -436,13 +512,12 @@ class ServerAPI:
                     )
                     failed_rollbacks.append(bucket_id)
             if failed_rollbacks:
-                # The import failed *and* the rollback is incomplete: these
-                # buckets are still stored, so a retry would be rejected as a
-                # duplicate. Surface this as a server error (not the
-                # client-fault 400) with the partial state spelled out.
+                # The import failed *and* the rollback is incomplete. Surface
+                # this as a server error (not the client-fault 400) with the
+                # partial state spelled out.
                 raise ImportRollbackError(
-                    "Import failed and rollback could not remove bucket(s) "
-                    f"{failed_rollbacks!r}; they remain stored. "
+                    "Import failed and rollback could not undo it for bucket(s) "
+                    f"{failed_rollbacks!r}; they hold a part of the import. "
                     f"Original error: {import_error!r}"
                 ) from import_error
             raise

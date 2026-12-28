@@ -395,6 +395,9 @@ class ServerAPI:
         An event with the same start and data as a stored one is the same event.
         If their durations differ, one of them was saved while the event was still
         growing, so the longer one is kept.
+
+        Events are only compared with stored ones, not with each other: two equal
+        events in a file were two events in the exported bucket as well.
         """
         total = len(events)
         # Not a time span; aw-server-rust leaves them out too.
@@ -410,10 +413,17 @@ class ServerAPI:
         stored = bucket.get(-1, start, end)
         stored_ids = {e.id for e in stored}
         longest: Dict[Any, Event] = {}
+        # The same by what the privacy rules make of the stored events: they may
+        # be older than a rule that the imported copy has already been through.
+        longest_filtered: Dict[Any, Event] = {}
         for e in stored:
-            key = _event_key(e)
-            if key not in longest or longest[key].duration < e.duration:
-                longest[key] = e
+            filtered = self.privacy_filter.apply(bucket_id, e)
+            for found, event in ((longest, e), (longest_filtered, filtered)):
+                if event is None:
+                    continue
+                key = _event_key(event)
+                if key not in found or found[key].duration < e.duration:
+                    found[key] = e
 
         new = []
         replaced: Dict[Any, Event] = {}
@@ -423,8 +433,11 @@ class ServerAPI:
                 continue
             # The stored event may be older than the privacy rule, or newer
             keys = {_event_key(e), _event_key(filtered)}
+            matches = [longest[key] for key in keys if key in longest]
+            if _event_key(e) in longest_filtered:
+                matches.append(longest_filtered[_event_key(e)])
             same = max(
-                (longest[key] for key in keys if key in longest),
+                matches,
                 key=lambda stored: stored.duration,
                 default=None,
             )
@@ -436,6 +449,7 @@ class ServerAPI:
                 replaced.setdefault(same.id, same)
                 for key in keys:
                     longest[key] = e
+                longest_filtered[_event_key(filtered)] = e
             new.append(e)
 
         def restore():

@@ -230,6 +230,32 @@ def test_import_into_existing_bucket_with_privacy_rule(flask_client, app, cleanu
         app.api.set_setting(PRIVACY_FILTERS_KEY, [])
 
 
+@pytest.mark.parametrize("duration, expected", [(60, "secret"), (90, "hidden")])
+def test_import_redacted_copy_of_an_event_older_than_the_rule(
+    flask_client, app, cleanup, duration, expected
+):
+    """The backup comes from an installation that already had the rule."""
+    bucket_id = "test-import-redacted-copy"
+    cleanup.append(bucket_id)
+    stored = _bucket(bucket_id, events=[_event(1, 60, "secret")])
+    assert _import(flask_client, stored).status_code == 200
+    rule = {
+        "enabled": True,
+        "pattern": "secret",
+        "field": "title",
+        "action": "redact",
+        "replacement": "hidden",
+    }
+    app.api.set_setting(PRIVACY_FILTERS_KEY, [rule])
+    try:
+        redacted = _bucket(bucket_id, events=[_event(1, duration, "hidden")])
+        for _ in range(2):
+            assert _import(flask_client, redacted).status_code == 200
+            assert _stored(flask_client, bucket_id) == [(expected, duration)]
+    finally:
+        app.api.set_setting(PRIVACY_FILTERS_KEY, [])
+
+
 def test_import_bad_events_rolls_back_failing_bucket(flask_client, cleanup):
     cleanup.append("test-import-badevents")
     r = flask_client.post(

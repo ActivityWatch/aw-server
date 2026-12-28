@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 import pytest
+from aw_core.models import Event
 from aw_server.privacy_filter import SETTING_KEY as PRIVACY_FILTERS_KEY
 
 
@@ -104,7 +105,7 @@ def test_import_own_export_adds_nothing(flask_client, cleanup):
     before = _stored(flask_client, bucket_id)
     assert len(before) == len(events)
 
-    export = flask_client.get("/api/0/export").json
+    export = flask_client.get(f"/api/0/buckets/{bucket_id}/export").json
     assert flask_client.post("/api/0/import", json=export).status_code == 200
     assert _stored(flask_client, bucket_id) == before
 
@@ -131,6 +132,20 @@ def test_import_keeps_event_that_started_before(flask_client, cleanup):
     bucket = _bucket(bucket_id, events=[_event(3, 60, "same")])
     assert _import(flask_client, bucket).status_code == 200
     assert _stored(flask_client, bucket_id) == [("same", 300), ("same", 60)]
+
+
+def test_import_of_event_objects_ignores_their_ids(flask_client, app, cleanup):
+    """An id from another database must not overwrite the event that has it here."""
+    bucket_id = "test-import-event-objects"
+    cleanup.append(bucket_id)
+    bucket = _bucket(bucket_id, events=[_event(1, 60, "stored")])
+    assert _import(flask_client, bucket).status_code == 200
+    stored = flask_client.get(f"/api/0/buckets/{bucket_id}/events").json[0]
+
+    event = Event(**_event(5, 60, "imported"), id=stored["id"])
+    app.api.import_all({bucket_id: _bucket(bucket_id, events=[event])})
+    assert _stored(flask_client, bucket_id) == [("stored", 60), ("imported", 60)]
+    assert event.id == stored["id"]  # the caller's event is left alone
 
 
 @pytest.mark.parametrize("fails", ["file", "storage"])

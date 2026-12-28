@@ -64,10 +64,7 @@ def _parse_events(events: List[Any]) -> List[Event]:
     """Events of an import, without the ids they had in another database."""
     parsed = []
     for event in events:
-        if isinstance(event, Event):
-            parsed.append(event)
-            continue
-        if not isinstance(event, dict):
+        if not isinstance(event, dict):  # An Event is a dict too
             raise TypeError("Event must be an object")
         ts = event.get("timestamp")
         # datetime is what this Python-level API accepts for `created`

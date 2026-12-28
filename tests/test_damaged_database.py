@@ -33,9 +33,9 @@ def test_starts_on_a_database_with_its_last_pages_missing(tmp_path, monkeypatch)
             storage_method=partial(PeeweeStorage, filepath=path),
             query_cache=False,
         )
-        return app.test_client()
+        return app, app.test_client()
 
-    client = start()
+    app, client = start()
     client.post(ROUTE, json={"type": "test", "client": "test", "hostname": "test"})
     events = [
         {
@@ -47,12 +47,15 @@ def test_starts_on_a_database_with_its_last_pages_missing(tmp_path, monkeypatch)
     ]
     assert client.post(ROUTE + "/events", json=events).status_code == 200
 
+    app.api.db.storage_strategy.db.close()
     db = sqlite3.connect(path)
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     page_size = db.execute("PRAGMA page_size").fetchone()[0]
     db.close()
     os.truncate(path, os.path.getsize(path) - 3 * page_size)
 
-    count = start().get(ROUTE + "/events/count")
+    app, client = start()
+    count = client.get(ROUTE + "/events/count")
+    app.api.db.storage_strategy.db.close()
     assert count.status_code == 200
     assert count.json > EVENTS * 0.9

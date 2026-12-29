@@ -9,6 +9,7 @@ from aw_datastore import get_storage_methods
 from . import __version__
 from .api import DEFAULT_QUERY_MAX_EVENTS
 from .config import config_section, default_port, load_config
+from .memory import limit_arenas
 from .profile import (
     DEFAULT_PROFILE,
     export_profile,
@@ -66,6 +67,7 @@ def _sqlite_removed_message(testing: bool, section: str = "server") -> str:
 
 def main():
     """Called from the executable and __main__.py"""
+    limit_arenas()
 
     settings, storage_method = parse_settings()
 

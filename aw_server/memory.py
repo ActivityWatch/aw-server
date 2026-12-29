@@ -6,6 +6,7 @@ so the server would stay that large until it is restarted.
 """
 
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -38,8 +39,12 @@ def limit_arenas() -> None:
 
     glibc gives threads their own heaps, up to 8 per processor core, and every
     one keeps some freed memory. Python runs one thread at a time, so the server
-    gains little from them.
+    gains little from them. A limit set in the environment stays.
     """
+    if "MALLOC_ARENA_MAX" in os.environ or "arena_max" in os.environ.get(
+        "GLIBC_TUNABLES", ""
+    ):
+        return
     mallopt = _glibc("mallopt")
     if mallopt and hasattr(ctypes.CDLL(None), "gnu_get_libc_version"):
         mallopt(_M_ARENA_MAX, MAX_ARENAS)

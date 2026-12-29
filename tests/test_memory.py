@@ -1,8 +1,10 @@
 """Memory goes back to the system after a slow query, and only then."""
 
+import os
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -56,11 +58,14 @@ def test_several_slow_requests_share_one_trim(monkeypatch):
     )
     for _ in range(3):
         memory._trim_soon()
-    assert done.wait(5) and calls == [1]
+    assert done.wait(5)
+    time.sleep(0.3)  # the others would have run by now
+    assert calls == [1]
 
 
 @pytest.mark.skipif(memory._malloc_trim is None, reason="needs glibc")
-def test_threads_share_two_arenas():
+@pytest.mark.parametrize("env, arenas", [({}, 2), ({"MALLOC_ARENA_MAX": "4"}, 4)])
+def test_threads_share_a_few_arenas(env, arenas):
     """In a process of its own: the limit holds for the whole process."""
     code = """
 import ctypes, threading
@@ -73,8 +78,14 @@ threads = [threading.Thread(target=work) for _ in range(8)]
 [t.start() for t in threads]
 ready.wait(); libc.malloc_stats(); stop.set()
 """
+    unset = ("MALLOC_ARENA_MAX", "GLIBC_TUNABLES")
+    env = {**{k: v for k, v in os.environ.items() if k not in unset}, **env}
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
     )
     assert result.returncode == 0, result.stderr
-    assert 1 <= result.stderr.count("Arena ") <= memory.MAX_ARENAS
+    assert result.stderr.count("Arena ") == arenas

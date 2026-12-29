@@ -103,3 +103,20 @@ def test_unexpected_storage_failure_is_still_server_error(application, monkeypat
         json={"timestamp": "2026-01-01T00:00:00Z", "duration": 5, "data": {}},
     )
     assert response.status_code == 500
+
+
+@pytest.mark.parametrize(
+    "path, event_id", [("events", True), ("heartbeat?pulsetime=1", False)]
+)
+def test_unreadable_stored_event_is_a_server_error(application, path, event_id):
+    """A watcher drops an event answered with 400, but retries one with 500."""
+    client = application.test_client()
+    event = {"timestamp": "2026-01-01T00:00:00Z", "duration": 0, "data": {}}
+    stored = client.post("/api/0/buckets/test/events", json=event).get_json()[0]
+    application.api.db.storage_strategy.db.execute_sql(
+        "UPDATE eventmodel SET datastr = '{broken' WHERE id = ?", (stored["id"],)
+    )
+    if event_id:
+        event["id"] = stored["id"]
+    response = client.post(f"/api/0/buckets/test/{path}", json=event)
+    assert response.status_code == 500, response.data

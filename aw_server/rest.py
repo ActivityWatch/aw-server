@@ -26,7 +26,7 @@ from flask_restx import Api, Resource, fields
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from . import logger
-from .api import ImportRollbackError, ServerAPI
+from .api import ImportRollbackError, InvalidEventError, ServerAPI
 from .csv_export import content_disposition
 from .exceptions import BadRequest, QueryAbandoned
 from .extension_cors import _matches_configured_origin
@@ -341,7 +341,7 @@ class EventsResource(Resource):
 
         try:
             events = current_app.api.create_events(bucket_id, events)
-        except ValueError as e:
+        except InvalidEventError as e:
             raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         return [e.to_json_dict() for e in events], 200
 
@@ -451,7 +451,7 @@ class HeartbeatResource(Resource):
             return {"message": "Server busy, try again later"}, 503
         try:
             event = current_app.api.heartbeat(bucket_id, heartbeat, pulsetime)
-        except ValueError as e:
+        except InvalidEventError as e:
             raise BadRequest("InvalidEvent", f"Invalid event: {e}") from e
         finally:
             self.lock.release()

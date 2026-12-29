@@ -6,7 +6,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from socket import gethostname
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import (
     Any,
     Callable,
@@ -46,6 +46,24 @@ class ImportRollbackError(RuntimeError):
     client: those buckets are still stored, so a retry would be rejected as a
     duplicate, and the client needs to know which ones to delete first.
     """
+
+
+class InvalidEventError(ValueError):
+    """The datastore refused an event a client sent.
+
+    Only this is a client error. Any other ValueError during a write can come from
+    reading a stored event that is damaged, and a watcher answered with 400 for
+    that would drop its event instead of sending it again.
+    """
+
+
+@contextmanager
+def _rejecting_invalid_events() -> Iterator[None]:
+    """Mark a ValueError from storing an event as the client's error."""
+    try:
+        yield
+    except ValueError as e:
+        raise InvalidEventError(str(e)) from e
 
 
 def get_device_id() -> str:
@@ -585,10 +603,12 @@ class ServerAPI:
         try:
             if len(events) == 1:
                 # Pass as single Event so Bucket.insert uses insert_one (returns Event with ID)
-                inserted = self.db[bucket_id].insert(events[0])
+                with _rejecting_invalid_events():
+                    inserted = self.db[bucket_id].insert(events[0])
                 return [inserted]
             else:
-                self.db[bucket_id].insert(events)
+                with _rejecting_invalid_events():
+                    self.db[bucket_id].insert(events)
                 return []
         finally:
             self._invalidate(affected)
@@ -756,7 +776,8 @@ class ServerAPI:
             )
 
         try:
-            inserted = self.db[bucket_id].insert(heartbeat)
+            with _rejecting_invalid_events():
+                inserted = self.db[bucket_id].insert(heartbeat)
         finally:
             self._invalidate([event_range(heartbeat)])
         # Cache the event as stored, with the id insert() assigned. Without the

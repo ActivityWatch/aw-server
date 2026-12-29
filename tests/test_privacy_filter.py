@@ -164,6 +164,45 @@ def test_removing_the_rules_stops_filtering(isolated_api):
         assert isolated_api.create_events(BUCKET, [_event(TITLES[1])])
 
 
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Private notes\nsecond line",
+        "Private notes\r\nsecond line",
+        "Private notes\u2028second line",
+        "Private notes\n",
+    ],
+)
+@pytest.mark.parametrize("pattern", [r"^Private .*$", r"^(\w+) .*$", r"^Private .*"])
+def test_rule_for_the_whole_title_sees_a_line_break(isolated_api, pattern, title):
+    """`.` stops at a line break unless told otherwise (same as aw-server-rust)."""
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [{**DROP, "pattern": pattern}])
+    assert isolated_api.create_events(BUCKET, [_event(title)]) == []
+    assert _titles(isolated_api) == []
+
+
+def test_line_break_rules_keep_their_anchors():
+    def kept(pattern, title):
+        rule = {**DROP, "pattern": pattern}
+        return (
+            PrivacyFilter([rule], strict=True).apply(BUCKET, _event(title)) is not None
+        )
+
+    assert not kept(r"^a.*\n.*z$", "a1\nz")  # a rule over two lines
+    assert kept(r"^bank", "foo\nbank account")  # ^ is the start of the title
+    assert kept(r"^Private .*$", "not Private x\ny")
+    assert kept(r"(?-s:^Private .*$)", "Private a\nb")  # (?-s:...) switches it off
+
+
+def test_redact_whole_title_with_line_break():
+    rule = {**REDACT, "pattern": r"^(\w+) .*$", "replacement": "REDACTED"}
+    filtered = PrivacyFilter([rule], strict=True).apply(
+        BUCKET, _event("Private notes\nsecond line")
+    )
+    assert filtered.data["title"] == "REDACTED"
+
+
 def test_nested_field_and_original_unchanged():
     rule = {**REDACT, "field": "tab.title"}
     event = Event(timestamp=NOW, data={"tab": {"title": "Banking"}, "title": "Banking"})

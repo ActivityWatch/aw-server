@@ -44,7 +44,10 @@ def _parse_rule(rule: Any) -> Optional[_Rule]:
     if action == "redact" and (not isinstance(replacement, str) or not replacement):
         raise ValueError("a redact rule needs a non-empty 'replacement' string")
     try:
-        pattern = re.compile(rule["pattern"])
+        # DOTALL: `.` also matches a line break, so a rule such as
+        # `^Private .*$` written for the whole title also sees a title with one
+        # (same as aw-server-rust). `(?-s:...)` in the pattern switches it off.
+        pattern = re.compile(rule["pattern"], re.DOTALL)
     except (re.error, OverflowError, RecursionError) as e:
         raise ValueError(f"invalid regex {rule['pattern']!r}: {e}") from e
     if not rule["enabled"]:

@@ -64,8 +64,8 @@ def test_several_slow_requests_share_one_trim(monkeypatch):
 
 
 @pytest.mark.skipif(memory._malloc_trim is None, reason="needs glibc")
-@pytest.mark.parametrize("env, arenas", [({}, 2), ({"MALLOC_ARENA_MAX": "4"}, 4)])
-def test_threads_share_a_few_arenas(env, arenas):
+@pytest.mark.parametrize("env, arenas", [({}, 1), ({"MALLOC_ARENA_MAX": "4"}, 4)])
+def test_threads_share_one_arena_unless_the_environment_says_otherwise(env, arenas):
     """In a process of its own: the limit holds for the whole process."""
     code = """
 import ctypes, threading

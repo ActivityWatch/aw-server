@@ -9,7 +9,6 @@ import copy
 import logging
 import re
 import unicodedata
-from functools import lru_cache
 from typing import Any, List, NamedTuple, Optional, Pattern
 
 from aw_core.models import Event
@@ -32,27 +31,21 @@ def _composed(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
-@lru_cache(maxsize=None)
-def _composed_pattern(pattern: Pattern[str]) -> Pattern[str]:
-    if _composed(pattern.pattern) == pattern.pattern:
-        return pattern
-    try:
-        return re.compile(_composed(pattern.pattern), pattern.flags)
-    except re.error:  # composing moved the end of a range like [x-y] before its start
-        return pattern
-
-
 def _found_in(pattern: Pattern[str], text: str) -> bool:
     """Whether the pattern matches the text, however the accents of either are stored.
 
     macOS stores "\u00e9" in file names, and so in window titles, as a letter and a
-    separate mark, while a keyboard types one character. Pattern and text are also
-    compared as they came: what an existing rule keeps out must stay out.
+    separate mark, while a keyboard types one character. The text is also compared as it
+    came: what an existing rule keeps out must stay out.
+
+    The pattern itself is never rewritten: composing "e\u0301?" would make the "?" apply
+    to the letter, and the ends of a range like [x-y] can move. So a pattern with
+    separate marks, such as one pasted from a file name, needs the text that way too.
     """
-    return any(
-        p.search(t)
-        for p in {pattern, _composed_pattern(pattern)}
-        for t in {text, _composed(text)}
+    if pattern.search(text) or pattern.search(_composed(text)):
+        return True
+    return _composed(pattern.pattern) != pattern.pattern and bool(
+        pattern.search(unicodedata.normalize("NFD", text))
     )
 
 

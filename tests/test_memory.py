@@ -14,6 +14,9 @@ QUERY = {"query": ["RETURN = 1;"], "timeperiods": ["2024-01-01/2024-01-02"]}
 @pytest.fixture
 def trims(monkeypatch):
     """Set when a trim ran; the wait before it is short."""
+    if memory._timer:  # left by a slow query in another test
+        memory._timer.cancel()
+        memory._timer.join()
     done = threading.Event()
     monkeypatch.setattr(memory, "_malloc_trim", lambda pad: done.set())
     monkeypatch.setattr(memory, "DELAY", 0.01)

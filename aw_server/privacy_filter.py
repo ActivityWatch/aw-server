@@ -8,6 +8,8 @@ Rules mean the same as in aw-server-rust (aw-datastore/src/privacy_filter.rs).
 import copy
 import logging
 import re
+import unicodedata
+from functools import lru_cache
 from typing import Any, List, NamedTuple, Optional, Pattern
 
 from aw_core.models import Event
@@ -23,6 +25,35 @@ class _Rule(NamedTuple):
     bucket_prefix: str
     # None drops the event
     replacement: Optional[str]
+
+
+def _composed(text: str) -> str:
+    """The text with each accented letter as one character (Unicode NFC)."""
+    return unicodedata.normalize("NFC", text)
+
+
+@lru_cache(maxsize=None)
+def _composed_pattern(pattern: Pattern[str]) -> Pattern[str]:
+    if _composed(pattern.pattern) == pattern.pattern:
+        return pattern
+    try:
+        return re.compile(_composed(pattern.pattern), pattern.flags)
+    except re.error:  # composing moved the end of a range like [x-y] before its start
+        return pattern
+
+
+def _found_in(pattern: Pattern[str], text: str) -> bool:
+    """Whether the pattern matches the text, however the accents of either are stored.
+
+    macOS stores "\u00e9" in file names, and so in window titles, as a letter and a
+    separate mark, while a keyboard types one character. Pattern and text are also
+    compared as they came: what an existing rule keeps out must stay out.
+    """
+    return any(
+        p.search(t)
+        for p in {pattern, _composed_pattern(pattern)}
+        for t in {text, _composed(text)}
+    )
 
 
 def _parse_rule(rule: Any) -> Optional[_Rule]:
@@ -55,7 +86,7 @@ def _parse_rule(rule: Any) -> Optional[_Rule]:
 def _matches(rule: _Rule, data: Any) -> bool:
     for key in rule.path:
         data = data.get(key) if isinstance(data, dict) else None
-    return isinstance(data, str) and rule.pattern.search(data) is not None
+    return isinstance(data, str) and _found_in(rule.pattern, data)
 
 
 class PrivacyFilter:

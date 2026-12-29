@@ -23,13 +23,19 @@ Only periods that ended at least ``margin`` ago are cached, so today and the
 current hour are always computed fresh. The cache is in-memory only: a restart
 starts empty, which also covers any write that bypassed the API (e.g. editing
 the database file directly while the server was stopped).
+
+Results are stored pickled and compressed, not as objects. A list of events takes
+3 to 5 times the memory of its JSON text, so a cache that held the objects and
+counted the text grew far past its limit. The stored bytes are what they count.
 """
 
 import hashlib
 import json
 import logging
+import pickle
 import re
 import threading
+import zlib
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Deque, Iterable, List, Optional, Tuple
@@ -40,6 +46,9 @@ _MIN = datetime.min.replace(tzinfo=timezone.utc)
 _MAX = datetime.max.replace(tzinfo=timezone.utc)
 
 TimeRange = Tuple[datetime, datetime]
+
+# What an entry takes besides the stored result: its key, period and dict slot.
+_ENTRY_OVERHEAD = 1024
 
 # A statement (at the start of the query or after a ';') assigning STARTTIME or
 # ENDTIME. See QueryCache.reads_outside_period.
@@ -80,7 +89,7 @@ class QueryCache:
     def __init__(
         self,
         max_entries: int = 10000,
-        max_bytes: int = 128 * 1024 * 1024,
+        max_bytes: int = 32 * 1024 * 1024,
         margin: timedelta = timedelta(minutes=10),
         write_log_size: int = 10000,
     ) -> None:
@@ -88,8 +97,8 @@ class QueryCache:
         self.max_bytes = max_bytes
         self.margin = margin
         self._lock = threading.Lock()
-        # key -> (period, result, size)
-        self._entries: "OrderedDict[str, Tuple[TimeRange, Any, int]]" = OrderedDict()
+        # key -> (period, packed result, size)
+        self._entries: "OrderedDict[str, Tuple[TimeRange, bytes, int]]" = OrderedDict()
         self._bytes = 0
         self._gen = 0
         # (generation, affected ranges) of recent writes, oldest first
@@ -126,9 +135,7 @@ class QueryCache:
             return self._gen
 
     def get(self, key: str) -> Optional[Any]:
-        """Return the cached result. It is shared, not copied: callers must not
-        mutate it (the REST layer only serializes it; a deepcopy per hit would
-        roughly double warm load times)."""
+        """Return a copy of the cached result."""
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -136,15 +143,19 @@ class QueryCache:
                 return None
             self._entries.move_to_end(key)
             self.hits += 1
-            return entry[1]
+            packed = entry[1]
+        # Safe to unpickle: only put() writes these bytes, and they stay in memory.
+        return pickle.loads(zlib.decompress(packed))
 
     def put(self, key: str, period: TimeRange, result: Any, started_gen: int) -> bool:
         """Store ``result`` unless a write overlapping ``period`` happened after ``started_gen``."""
         period = (_utc(period[0]), _utc(period[1]))
         try:
-            size = len(json.dumps(result, default=str))
-        except (TypeError, ValueError):
+            # Level 1: higher levels save little more and take twice as long.
+            packed = zlib.compress(pickle.dumps(result, pickle.HIGHEST_PROTOCOL), 1)
+        except (pickle.PicklingError, TypeError, AttributeError, RecursionError):
             return False
+        size = len(packed) + _ENTRY_OVERHEAD
         if size > self.max_bytes:
             return False
         with self._lock:
@@ -160,7 +171,7 @@ class QueryCache:
             old = self._entries.pop(key, None)
             if old:
                 self._bytes -= old[2]
-            self._entries[key] = (period, result, size)
+            self._entries[key] = (period, packed, size)
             self._bytes += size
             while self._entries and (
                 len(self._entries) > self.max_entries or self._bytes > self.max_bytes

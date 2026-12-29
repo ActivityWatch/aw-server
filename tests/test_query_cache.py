@@ -1,3 +1,5 @@
+import gc
+import tracemalloc
 from datetime import datetime, timedelta, timezone
 
 import aw_datastore
@@ -105,6 +107,58 @@ def test_lru_bounds():
     assert c.get(keys[0]) is None
     assert c.get(keys[2]) == [0]
     assert c.stats()["entries"] == 2
+
+
+def day_of_events(day: int, n: int = 500):
+    """What a query for one day returns: the events and a summary."""
+    start = DAY1[0] + timedelta(days=day)
+    events = [
+        Event(
+            timestamp=start + timedelta(minutes=i),
+            duration=timedelta(seconds=i % 60),
+            data={"app": f"app {i % 7}", "title": f"Document {day}.{i} - Editor"},
+        )
+        for i in range(n)
+    ]
+    return {"events": events, "duration": timedelta(seconds=n)}
+
+
+def test_limit_holds_for_the_memory_really_used():
+    """Measured, not counted: the objects take several times their JSON text."""
+    c = QueryCache(max_bytes=256 * 1024)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        for day in range(60):
+            period = (DAY1[0] + timedelta(days=day), DAY2[0] + timedelta(days=day))
+            assert c.put(c.key("q", period), period, day_of_events(day), 0)
+        gc.collect()
+        used, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    stats = c.stats()
+    assert 1 < stats["entries"] < 60, "the limit must have been reached"
+    assert used <= c.max_bytes * 1.1
+    # and the count is honest in both directions
+    assert used >= stats["bytes"] * 0.5
+
+
+def test_cached_result_is_an_equal_independent_copy():
+    c = QueryCache()
+    result = day_of_events(0)
+    key = c.key("q", DAY1)
+    c.put(key, DAY1, result, 0)
+    first = c.get(key)
+    assert first == result
+    assert type(first["events"][0]) is Event
+    first["events"].clear()
+    assert len(c.get(key)["events"]) == len(result["events"]) == 500
+
+
+def test_result_that_cannot_be_stored_is_skipped():
+    c = QueryCache()
+    assert not c.put(c.key("q", DAY1), DAY1, lambda: None, 0)
+    assert c.stats()["entries"] == 0
 
 
 def test_clear_blocks_inflight_store():

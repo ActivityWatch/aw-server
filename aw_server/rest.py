@@ -650,15 +650,13 @@ class ImportAllResource(Resource):
                 buckets = request.get_json()["buckets"]
                 current_app.api.import_all(buckets)
         except ImportRollbackError as e:
-            # The import failed *and* rollback could not remove some created
-            # buckets: they are still stored, so a retry would be rejected as a
-            # duplicate. This is a server-side failure, but the message names the
-            # buckets to clean up before retrying.
+            # The import failed *and* rollback could not undo it for some buckets.
+            # This is a server-side failure; the message names those buckets.
             logger.error(f"Import failed with incomplete rollback: {e!r}")
             return {"message": str(e)}, 500
         except (KeyError, TypeError, ValueError) as e:
-            # Malformed export or a bucket that already exists: the client's
-            # fault, so a 400 with a message instead of a traceback.
+            # Malformed export: the client's fault, so a 400 with a message
+            # instead of a traceback.
             logger.warning(f"Import failed: {e!r}")
             reason = f"missing field {e}" if isinstance(e, KeyError) else str(e)
             return {"message": f"Import failed: {reason}"}, 400

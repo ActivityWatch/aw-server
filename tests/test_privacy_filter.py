@@ -286,8 +286,31 @@ def test_what_a_rule_keeps_out_today_stays_out(pattern, title):
 
 @pytest.mark.parametrize(
     "pattern, title",
-    # Composed, the first would find "caf" and the second every small letter
-    [("^cafe\u0301?$", "caf"), ("[\u212a-\u212b]", "report")],
+    [
+        # Nothing to compose with: the character before the mark is a "]", "." or ")"
+        (pattern, title)
+        for pattern in ("[ae]\u0301", "caf.\u0301", "(e)\u0301")
+        for title in ("caf\u00e9", "cafe\u0301")
+    ]
+    # Korean, the vowel and the final consonant of "\ud55c"
+    + [("[\u1112]\u1161", "\ud55c"), ("(\u1112\u1161)\u11ab", "\ud55c")],
+)
+def test_a_mark_after_a_group_or_a_dot_finds_the_typed_letter(pattern, title):
+    rule = {**DROP, "pattern": pattern}
+    event = _event(title)
+    assert PrivacyFilter([rule], strict=True).apply(BUCKET, event) is None
+
+
+@pytest.mark.parametrize(
+    "pattern, title",
+    [
+        # Composed, the first would find "caf" and the second every small letter
+        ("^cafe\u0301?$", "caf"),
+        ("[\u212a-\u212b]", "report"),
+        # An emoji is no accent: "^e" doesn't find the "\u00e9" of "\u00e9t\u00e9"
+        ("\u2764\ufe0f|^e", "\u00e9t\u00e9"),
+        ("1\ufe0f\u20e3|^e", "\u00e9t\u00e9"),
+    ],
 )
 def test_a_rule_with_separate_marks_finds_nothing_else(pattern, title):
     rule = {**DROP, "pattern": pattern}

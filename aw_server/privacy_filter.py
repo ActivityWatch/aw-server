@@ -31,6 +31,25 @@ def _composed(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+def _has_separate_marks(pattern: str) -> bool:
+    """Whether a pattern contains an accent as a separate mark, or a Korean letter in parts.
+
+    It doesn't matter what is before the mark: in "[ae]\u0301" it is a "]", which has no
+    form with an accent. The variation selectors after emoji and enclosing marks such as
+    the keycap are marks, too, but no letter has them as a part.
+    """
+    return not pattern.isascii() and any(
+        "\u1100" <= char <= "\u1112"
+        or "\u1161" <= char <= "\u1175"
+        or "\u11a8" <= char <= "\u11c2"
+        or (
+            unicodedata.category(char) in ("Mn", "Mc")
+            and not "\ufe00" <= char <= "\ufe0f"
+        )
+        for char in pattern
+    )
+
+
 def _found_in(pattern: Pattern[str], text: str) -> bool:
     """Whether the pattern matches the text, however the accents of either are stored.
 
@@ -44,7 +63,7 @@ def _found_in(pattern: Pattern[str], text: str) -> bool:
     """
     if pattern.search(text) or pattern.search(_composed(text)):
         return True
-    return _composed(pattern.pattern) != pattern.pattern and bool(
+    return _has_separate_marks(pattern.pattern) and bool(
         pattern.search(unicodedata.normalize("NFD", text))
     )
 

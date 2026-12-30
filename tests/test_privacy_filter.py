@@ -1,6 +1,7 @@
 """Rules saved under Settings -> Privacy must hold for everything that is stored."""
 
 import json
+import unicodedata
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -280,3 +281,77 @@ def test_rules_survive_a_damaged_settings_file(tmp_path, monkeypatch):
     _create_bucket(api)
     assert api.get_setting("privacy_filters") == [DROP]
     assert api.create_events(BUCKET, [_event(TITLES[1])]) == []
+
+
+@pytest.mark.parametrize(
+    "word", ["Geh\u00e4lter", "\u7d66\u4e0e\u30c7\u30fc\u30bf", "\ubcf4\uace0\uc11c"]
+)
+def test_rule_sees_accents_however_they_are_stored(isolated_api, word):
+    """A keyboard types "ä" as one character, a file name on a Mac has two."""
+    forms = [unicodedata.normalize(form, word) for form in ("NFC", "NFD")]
+    assert forms[0] != forms[1]
+    _create_bucket(isolated_api)
+    for pattern in forms:
+        isolated_api.set_setting("privacy_filters", [{**DROP, "pattern": pattern}])
+        for title in forms:
+            assert isolated_api.create_events(BUCKET, [_event(f"{title}.xlsx")]) == []
+    assert _titles(isolated_api) == []
+
+
+def test_accents_that_no_rule_is_about_stay_as_stored(isolated_api):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [{**DROP, "pattern": "bank"}])
+    isolated_api.create_events(BUCKET, [_event("re\u0301sume\u0301")])
+    assert _titles(isolated_api) == ["re\u0301sume\u0301"]
+
+
+KEPT_OUT_TODAY = [
+    ("cafe", "cafe\u0301"),
+    ("\\u0301", "cafe\u0301"),
+    # Rules with separate marks, such as one pasted from a file name
+    ("cafe\u0301?$", "cafe"),
+    ("\u1112\u1161", "\u1112\u1161\u11ab\u1100\u116e\u11a8"),
+    # The composed forms of these are no valid range
+    ("[\uf900-\ufa6d]", "\uf900"),
+]
+
+
+@pytest.mark.parametrize("pattern, title", KEPT_OUT_TODAY)
+def test_what_a_rule_keeps_out_today_stays_out(pattern, title):
+    rule = {**DROP, "pattern": pattern}
+    event = _event(title)
+    assert PrivacyFilter([rule], strict=True).apply(BUCKET, event) is None
+
+
+@pytest.mark.parametrize(
+    "pattern, title",
+    [
+        # Nothing to compose with: the character before the mark is a "]", "." or ")"
+        (pattern, title)
+        for pattern in ("[ae]\u0301", "caf.\u0301", "(e)\u0301")
+        for title in ("caf\u00e9", "cafe\u0301")
+    ]
+    # Korean, the vowel and the final consonant of "\ud55c"
+    + [("[\u1112]\u1161", "\ud55c"), ("(\u1112\u1161)\u11ab", "\ud55c")],
+)
+def test_a_mark_after_a_group_or_a_dot_finds_the_typed_letter(pattern, title):
+    rule = {**DROP, "pattern": pattern}
+    event = _event(title)
+    assert PrivacyFilter([rule], strict=True).apply(BUCKET, event) is None
+
+
+@pytest.mark.parametrize(
+    "pattern, title",
+    [
+        # Composed, the first would find "caf" and the second every small letter
+        ("^cafe\u0301?$", "caf"),
+        ("[\u212a-\u212b]", "report"),
+        # An emoji is no accent: "^e" doesn't find the "\u00e9" of "\u00e9t\u00e9"
+        ("\u2764\ufe0f|^e", "\u00e9t\u00e9"),
+        ("1\ufe0f\u20e3|^e", "\u00e9t\u00e9"),
+    ],
+)
+def test_a_rule_with_separate_marks_finds_nothing_else(pattern, title):
+    rule = {**DROP, "pattern": pattern}
+    event = _event(title)
+    assert PrivacyFilter([rule], strict=True).apply(BUCKET, event) == event

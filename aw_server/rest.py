@@ -30,6 +30,7 @@ from .api import ImportRollbackError, InvalidEventError, ServerAPI
 from .csv_export import content_disposition
 from .exceptions import BadRequest, QueryAbandoned
 from .extension_cors import _matches_configured_origin
+from .memory import trim_after_slow_request
 from .surrogates import repair_surrogates
 
 T = TypeVar("T")
@@ -491,6 +492,7 @@ class QueryResource(Resource):
         " (also accepted as a boolean `cache` field in the body). Default: true.",
     )
     def post(self):
+        trim_after_slow_request()
         name = ""
         if "name" in request.args:
             name = request.args["name"]

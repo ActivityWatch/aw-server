@@ -355,3 +355,44 @@ def test_a_rule_with_separate_marks_finds_nothing_else(pattern, title):
     rule = {**DROP, "pattern": pattern}
     event = _event(title)
     assert PrivacyFilter([rule], strict=True).apply(BUCKET, event) == event
+
+
+@pytest.mark.parametrize(
+    "title, pattern",
+    [
+        # What the title has, and a rule that somebody types: the same on the screen
+        ("Tarjeta (105\u00a0x\u00a0148\u00a0mm)", "105 x 148 mm"),
+        ("Prix : 1\u202f000 \u20ac", "1 000 \u20ac"),
+        ("Docs - Work - Microsoft\u200b Edge", "Microsoft Edge"),
+        ("\u200eWhatsApp", "^WhatsApp$"),
+        ("cafe\u200b\u0301", "^caf\u00e9$"),
+        ("cafe\u200b\u0301", "^caf[ae]\u0301$"),
+        # The rule itself has such a character, for example copied from the title
+        ("105\u00a0x", "105\u00a0x"),
+        ("105\u00a0x", r"105\xa0x"),
+        ("Microsoft\u200b Edge", "Microsoft. Edge"),
+    ],
+)
+def test_rule_sees_other_spaces_and_invisible_characters(isolated_api, title, pattern):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [{**DROP, "pattern": pattern}])
+    assert isolated_api.create_events(BUCKET, [_event(title)]) == []
+    assert _titles(isolated_api) == []
+
+
+@pytest.mark.parametrize(
+    "title, pattern",
+    [
+        ("a\u00a0b\u200b", "bank"),
+        ("Microsoft\u200bEdge", "Microsoft Edge"),
+        # Joiners change how the letters around them look
+        ("\u0645\u06cc\u200c\u062e", "\u0645\u06cc\u062e"),
+    ],
+)
+def test_other_titles_with_such_characters_stay_as_they_came(
+    isolated_api, title, pattern
+):
+    _create_bucket(isolated_api)
+    isolated_api.set_setting("privacy_filters", [{**DROP, "pattern": pattern}])
+    isolated_api.create_events(BUCKET, [_event(title)])
+    assert _titles(isolated_api) == [title]

@@ -26,9 +26,27 @@ class _Rule(NamedTuple):
     replacement: Optional[str]
 
 
+# Spaces that look like the one on the keyboard: "105\u00a0x\u00a0148\u00a0mm"
+_SPACES = "\u00a0\u1680\u202f\u205f\u3000" + "".join(map(chr, range(0x2000, 0x200B)))
+# Characters nobody sees: "Microsoft\u200b Edge", "\u200eWhatsApp" on a Mac. The joiners
+# U+200C and U+200D are not among them, they change how the letters around them look.
+_INVISIBLE = "\u00ad\u061c\u200b\u200e\u200f\u2060\ufeff" + "".join(
+    map(chr, [*range(0x202A, 0x202F), *range(0x2066, 0x206A)])
+)
+_AS_TYPED = str.maketrans(_SPACES, " " * len(_SPACES), _INVISIBLE)
+
+
 def _composed(text: str) -> str:
     """The text with each accented letter as one character (Unicode NFC)."""
     return unicodedata.normalize("NFC", text)
+
+
+def _as_typed(text: str) -> str:
+    """The composed text with only ordinary spaces and without invisible characters.
+
+    That is how somebody would type it: a keyboard has no U+00A0 and no U+200B.
+    """
+    return _composed(text.translate(_AS_TYPED))
 
 
 def _has_separate_marks(pattern: str) -> bool:
@@ -51,21 +69,25 @@ def _has_separate_marks(pattern: str) -> bool:
 
 
 def _found_in(pattern: Pattern[str], text: str) -> bool:
-    """Whether the pattern matches the text, however the accents of either are stored.
+    """Whether the pattern matches the text, or another text that looks the same.
 
     macOS stores "\u00e9" in file names, and so in window titles, as a letter and a
-    separate mark, while a keyboard types one character. The text is also compared as it
-    came: what an existing rule keeps out must stay out.
+    separate mark, while a keyboard types one character. Many web pages have U+00A0 for a
+    space, and Edge puts U+200B into its own name. The text is also compared as it came:
+    what an existing rule keeps out must stay out.
 
     The pattern itself is never rewritten: composing "e\u0301?" would make the "?" apply
     to the letter, and the ends of a range like [x-y] can move. So a pattern with
     separate marks, such as one pasted from a file name, needs the text that way too.
     """
-    if pattern.search(text) or pattern.search(_composed(text)):
+    if pattern.search(text):
         return True
-    return _has_separate_marks(pattern.pattern) and bool(
-        pattern.search(unicodedata.normalize("NFD", text))
-    )
+    if text.isascii():
+        return False
+    forms = {_composed(text), _as_typed(text)}
+    if _has_separate_marks(pattern.pattern):
+        forms |= {unicodedata.normalize("NFD", form) for form in forms}
+    return any(map(pattern.search, forms))
 
 
 def _parse_rule(rule: Any) -> Optional[_Rule]:

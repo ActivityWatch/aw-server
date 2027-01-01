@@ -729,28 +729,21 @@ class ServerAPI:
 
     @check_bucket_exists
     @_serialized
+    @_forget_last_event
     def delete_events(self, bucket_id: str, event_ids: List[int]) -> int:
         """Delete many events from a bucket in one request.
 
         Unknown and duplicate ids are ignored. Returns the number of events
         that existed and were deleted.
         """
-        ranges = []
-        deleted = 0
         try:
-            for event_id in dict.fromkeys(event_ids):
-                old = self.db[bucket_id].get_by_id(event_id)
-                if old:
-                    ranges.append(event_range(old))
-                    if self.db[bucket_id].delete(event_id):
-                        deleted += 1
-            return deleted
-        finally:
-            if ranges:
-                self._invalidate(ranges)
-                # Same reason as delete_event: a deleted event may be the
-                # cached heartbeat last_event.
-                self.last_event.pop(bucket_id, None)
+            deleted = self.db[bucket_id].delete_many(event_ids)
+            self._invalidate([event_range(e) for e in deleted])
+        except Exception:
+            # A storage that deletes one by one may have removed some of them
+            self._invalidate_all()
+            raise
+        return len(deleted)
 
     @check_bucket_exists
     @_serialized

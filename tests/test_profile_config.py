@@ -168,19 +168,21 @@ class TestParseSettings:
         assert settings.profile == "research"
 
     @pytest.mark.parametrize(
-        "value, expected",
+        "value, expected, ignored",
         [
-            ('""', []),
-            ('"http://localhost:8000"', ["http://localhost:8000"]),
-            ('"http://a:1,http://b:2"', ["http://a:1", "http://b:2"]),
-            ('"http://a:1, http://b:2"', ["http://a:1", "http://b:2"]),
-            ("[]", []),
-            ('["http://a:1", "http://b:2"]', ["http://a:1", "http://b:2"]),
-            ('["http://a:1", 8000]', ["http://a:1"]),
-            ("false", []),
+            ('""', [], False),
+            ('"http://localhost:8000"', ["http://localhost:8000"], False),
+            ('"http://a:1,http://b:2"', ["http://a:1", "http://b:2"], False),
+            ('"http://a:1, http://b:2"', ["http://a:1", "http://b:2"], False),
+            ("[]", [], False),
+            ('["http://a:1", "http://b:2"]', ["http://a:1", "http://b:2"], False),
+            ('["http://a:1", 8000]', ["http://a:1"], True),
+            ("false", [], True),
         ],
     )
-    def test_cors_origins_from_config(self, xdg_tmp, monkeypatch, value, expected):
+    def test_cors_origins_from_config(
+        self, xdg_tmp, monkeypatch, value, expected, ignored
+    ):
         import aw_core.dirs as aw_dirs
 
         cfg = Path(aw_dirs.get_config_dir("aw-server")) / "aw-server.toml"
@@ -188,6 +190,7 @@ class TestParseSettings:
         monkeypatch.setattr(sys, "argv", ["aw-server"])
         settings, _storage = parse_settings()
         assert settings.cors_origins == expected
+        assert settings.invalid_cors_origins is ignored
 
     def test_cors_origins_from_command_line(self, xdg_tmp, monkeypatch):
         monkeypatch.setattr(

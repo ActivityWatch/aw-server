@@ -1,7 +1,7 @@
 import logging
 import os
 import sys
-from typing import List
+from typing import List, Tuple
 
 from aw_core.dirs import get_config_dir, get_data_dir, legacy_testing_suffix
 from aw_core.log import setup_logging
@@ -36,18 +36,17 @@ def _coerce_api_key(raw: object) -> str:
     return ""
 
 
-def _parse_cors_origins(raw: object) -> List[str]:
+def _parse_cors_origins(raw: object) -> Tuple[List[str], bool]:
     """Origins from a comma-separated string or a list of strings.
 
-    aw-server-rust takes a list, so people write one here, too.
+    aw-server-rust takes a list, so people write one here, too. The second
+    value is True if something in it was no text and is ignored.
     """
     entries = raw.split(",") if isinstance(raw, str) else raw
     if not isinstance(entries, list):
         entries = [entries]
-    for entry in entries:
-        if not isinstance(entry, str):
-            logger.warning("Ignoring cors_origins entry that is no text: %r", entry)
-    return [e.strip() for e in entries if isinstance(e, str) and e.strip()]
+    texts = [e.strip() for e in entries if isinstance(e, str)]
+    return [e for e in texts if e], len(texts) < len(entries)
 
 
 def _sqlite_removed_message(testing: bool, section: str = "server") -> str:
@@ -109,6 +108,12 @@ def main():
         logger.warning(
             "Ignoring non-string api_key: API key authentication is DISABLED. "
             "Quote the key in the config file to enable it."
+        )
+
+    if settings.invalid_cors_origins:
+        logger.warning(
+            "Ignoring what is no text in cors_origins. Write the addresses in "
+            'quotes, for example "http://localhost:8000"'
         )
 
     logger.info(f"Using storage method: {settings.storage}")
@@ -238,7 +243,10 @@ def parse_settings():
             else:
                 vars(settings)[key] = value
 
-    settings.cors_origins = _parse_cors_origins(settings.cors_origins)
+    # The warning is deferred until logging is ready, like the one for api_key.
+    settings.cors_origins, settings.invalid_cors_origins = _parse_cors_origins(
+        settings.cors_origins
+    )
 
     # main() explains a removed option; the lookup must not fail first, also
     # once aw-core drops its "sqlite" entry.

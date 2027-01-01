@@ -176,6 +176,7 @@ class TestParseSettings:
             ('"http://a:1, http://b:2"', ["http://a:1", "http://b:2"], False),
             ("[]", [], False),
             ('["http://a:1", "http://b:2"]', ["http://a:1", "http://b:2"], False),
+            ('["http://a:1,http://b:2"]', ["http://a:1", "http://b:2"], False),
             ('["http://a:1", 8000]', ["http://a:1"], True),
             ("false", [], True),
         ],

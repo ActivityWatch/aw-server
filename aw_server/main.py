@@ -42,11 +42,11 @@ def _parse_cors_origins(raw: object) -> Tuple[List[str], bool]:
     aw-server-rust takes a list, so people write one here, too. The second
     value is True if something in it was no text and is ignored.
     """
-    entries = raw.split(",") if isinstance(raw, str) else raw
-    if not isinstance(entries, list):
-        entries = [entries]
-    texts = [e.strip() for e in entries if isinstance(e, str)]
-    return [e for e in texts if e], len(texts) < len(entries)
+    entries = raw if isinstance(raw, list) else [raw]
+    texts = [e for e in entries if isinstance(e, str)]
+    # Also within a list: ["http://a:1,http://b:2"] is the old value in brackets.
+    origins = [o.strip() for text in texts for o in text.split(",")]
+    return [o for o in origins if o], len(texts) < len(entries)
 
 
 def _sqlite_removed_message(testing: bool, section: str = "server") -> str:

@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+from typing import List
 
 from aw_core.dirs import get_config_dir, get_data_dir, legacy_testing_suffix
 from aw_core.log import setup_logging
@@ -33,6 +34,20 @@ def _coerce_api_key(raw: object) -> str:
     if isinstance(raw, str):
         return raw
     return ""
+
+
+def _parse_cors_origins(raw: object) -> List[str]:
+    """Origins from a comma-separated string or a list of strings.
+
+    aw-server-rust takes a list, so people write one here, too.
+    """
+    entries = raw.split(",") if isinstance(raw, str) else raw
+    if not isinstance(entries, list):
+        entries = [entries]
+    for entry in entries:
+        if not isinstance(entry, str):
+            logger.warning("Ignoring cors_origins entry that is no text: %r", entry)
+    return [e.strip() for e in entries if isinstance(e, str) and e.strip()]
 
 
 def _sqlite_removed_message(testing: bool, section: str = "server") -> str:
@@ -223,7 +238,7 @@ def parse_settings():
             else:
                 vars(settings)[key] = value
 
-    settings.cors_origins = [o for o in settings.cors_origins.split(",") if o]
+    settings.cors_origins = _parse_cors_origins(settings.cors_origins)
 
     # main() explains a removed option; the lookup must not fail first, also
     # once aw-core drops its "sqlite" entry.

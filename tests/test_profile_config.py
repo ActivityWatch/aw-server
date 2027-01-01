@@ -167,6 +167,35 @@ class TestParseSettings:
         assert settings.port == 5667
         assert settings.profile == "research"
 
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ('""', []),
+            ('"http://localhost:8000"', ["http://localhost:8000"]),
+            ('"http://a:1,http://b:2"', ["http://a:1", "http://b:2"]),
+            ('"http://a:1, http://b:2"', ["http://a:1", "http://b:2"]),
+            ("[]", []),
+            ('["http://a:1", "http://b:2"]', ["http://a:1", "http://b:2"]),
+            ('["http://a:1", 8000]', ["http://a:1"]),
+            ("false", []),
+        ],
+    )
+    def test_cors_origins_from_config(self, xdg_tmp, monkeypatch, value, expected):
+        import aw_core.dirs as aw_dirs
+
+        cfg = Path(aw_dirs.get_config_dir("aw-server")) / "aw-server.toml"
+        cfg.write_text(f"[server]\ncors_origins = {value}\n")
+        monkeypatch.setattr(sys, "argv", ["aw-server"])
+        settings, _storage = parse_settings()
+        assert settings.cors_origins == expected
+
+    def test_cors_origins_from_command_line(self, xdg_tmp, monkeypatch):
+        monkeypatch.setattr(
+            sys, "argv", ["aw-server", "--cors-origins", "http://a:1,http://b:2"]
+        )
+        settings, _storage = parse_settings()
+        assert settings.cors_origins == ["http://a:1", "http://b:2"]
+
     def test_conflicting_flags_are_a_usage_error(self, xdg_tmp, monkeypatch):
         monkeypatch.setattr(
             sys, "argv", ["aw-server", "--testing", "--profile", "research"]

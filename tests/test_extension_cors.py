@@ -1,4 +1,4 @@
-"""Tests for moz-extension CORS endpoint scoping (extension_cors module)."""
+"""Tests for browser extension CORS endpoint scoping (extension_cors module)."""
 
 import pytest
 
@@ -10,6 +10,7 @@ from aw_server.extension_cors import (
 from aw_server.server import AWFlask
 
 _EXT_ORIGIN = "moz-extension://aabbccddeeff00112233445566778899"
+_SAFARI_ORIGIN = "safari-web-extension://f021c27a-d631-4366-8209-22b35217d10a"
 _HOST = "127.0.0.1"
 
 
@@ -70,6 +71,7 @@ def test_is_allowed_path_unit(path, expected):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("origin", [_EXT_ORIGIN, _SAFARI_ORIGIN])
 @pytest.mark.parametrize(
     "method,path",
     [
@@ -80,15 +82,17 @@ def test_is_allowed_path_unit(path, expected):
         ("POST", "/api/0/buckets/aw-watcher-web-testhost/heartbeat"),
     ],
 )
-def test_extension_allowed(client, method, path):
-    """moz-extension origins are permitted at aw-watcher-web's endpoints."""
-    headers = {"Origin": _EXT_ORIGIN}
+def test_extension_allowed(client, method, path, origin):
+    """Extension origins are permitted at aw-watcher-web's endpoints."""
+    headers = {"Origin": origin}
     r = client.open(path, method=method, headers=headers)
     assert (
         r.status_code != 403
     ), f"{method} {path} should not be blocked; got {r.status_code}"
+    assert r.headers.get("Access-Control-Allow-Origin") == origin
 
 
+@pytest.mark.parametrize("origin", [_EXT_ORIGIN, _SAFARI_ORIGIN])
 @pytest.mark.parametrize(
     "method,path",
     [
@@ -104,9 +108,9 @@ def test_extension_allowed(client, method, path):
         ("POST", "/api/0/buckets/aw-watcher-afk-testhost/heartbeat"),
     ],
 )
-def test_extension_blocked(client, method, path):
-    """moz-extension origins are blocked at endpoints beyond aw-watcher-web's needs."""
-    headers = {"Origin": _EXT_ORIGIN}
+def test_extension_blocked(client, method, path, origin):
+    """Extension origins are blocked at endpoints beyond aw-watcher-web's needs."""
+    headers = {"Origin": origin}
     r = client.open(path, method=method, headers=headers)
     assert (
         r.status_code == 403

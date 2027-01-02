@@ -14,7 +14,7 @@ from datetime import timedelta
 from typing import Callable, ContextManager, Deque, Iterator
 
 # Measured with 24 clients that give up after 4 s: with 4 at once, each took so
-# long that a third fewer were answered than with 2.
+# long that a quarter fewer were answered than with 2.
 QUERIES_AT_ONCE = 2
 
 # Only one query over a longer period works at a time, so that two of them (say

@@ -81,6 +81,15 @@ def test_retry_reuses_periods_finished_before_the_disconnect(api, fetched):
     assert fetched == [START + timedelta(days=2)] * 2
 
 
+def test_a_long_period_is_not_finished_for_the_cache(api, fetched):
+    cached_api = ServerAPI(db=api.db, testing=True, query_cache=True)
+    q = 'a = query_bucket("a"); b = query_bucket("b"); RETURN = [a, b];'
+    period = f"{START.isoformat()}/{(START + timedelta(days=30)).isoformat()}"
+    with pytest.raises(QueryAbandoned, match="0 of 1 timeperiods done"):
+        cached_api.query2("t", q, [period], is_abandoned=lambda: len(fetched) >= 1)
+    assert len(fetched) == 1
+
+
 def test_client_disconnected():
     server, client = socket.socketpair()
     with server, client:

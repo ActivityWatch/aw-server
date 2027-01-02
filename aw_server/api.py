@@ -34,7 +34,7 @@ from .privacy_filter import SETTING_KEY as PRIVACY_FILTERS_KEY
 from .privacy_filter import PrivacyFilter
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
-from .query_turns import QueryTurns
+from .query_turns import LONG_PERIOD, QueryTurns
 from .settings import Settings
 from .surrogates import SurrogateSafeJSONEncoder, repair_surrogates
 
@@ -892,8 +892,8 @@ class ServerAPI:
         Each period waits for its turn, see query_turns.py.
 
         ``is_abandoned`` is polled while waiting, between timeperiods, and
-        between bucket fetches if the result can't be cached. Once it returns
-        True, the rest of the work is skipped by raising QueryAbandoned.
+        between bucket fetches unless a day is being finished for the cache.
+        Once it returns True, the rest of the work is skipped by raising QueryAbandoned.
         Periods finished by then stay cached for a retry.
         """
         query = "".join(query)
@@ -942,10 +942,14 @@ class ServerAPI:
                 # The same query may have been answered while this one waited.
                 res = qc.get(key)
                 if res is None:
-                    # Once started, it is finished even if the client leaves:
+                    # Once started, a day is finished even if the client leaves:
                     # with the result in the cache, the retry gets through.
+                    finish = endtime - starttime <= LONG_PERIOD
                     db = _EventBudget(
-                        self.db, self.query_max_events, period, lambda: None
+                        self.db,
+                        self.query_max_events,
+                        period,
+                        (lambda: None) if finish else check_abandoned,
                     )
                     started = qc.generation()
                     res = query2.query(name, query, starttime, endtime, db)

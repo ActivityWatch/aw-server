@@ -181,7 +181,12 @@ def _parse_event(data) -> Event:
         # require a real integer before checking the SQLite int64 range.
         if isinstance(event_id, bool) or not isinstance(event_id, int):
             raise BadRequest("InvalidEvent", "Event id must be an integer or null")
-        if not -(2**63) <= event_id <= 2**63 - 1:
+        if event_id < 0:
+            # The read/delete routes cannot address a negative id (the
+            # <int:event_id> converter is unsigned and bulk delete requires
+            # 0 <= id), so storing one would create an unreachable row.
+            raise BadRequest("InvalidEvent", "Event id must not be negative")
+        if event_id > 2**63 - 1:
             raise BadRequest(
                 "InvalidEvent", "Event id is outside the SQLite int64 range"
             )

@@ -155,7 +155,7 @@ def test_invalid_authorization_returns_401(client, header):
 def test_static_files_are_public(client):
     """Non-/api paths (static files) are always accessible."""
     r = client.get("/")
-    # 404 expected because there is no index.html in tests, but NOT 401.
+    # 503 expected because there is no index.html in tests, but NOT 401.
     assert r.status_code != 401
 
 

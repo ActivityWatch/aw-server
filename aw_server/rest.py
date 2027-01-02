@@ -362,8 +362,8 @@ class EventCountResource(Resource):
         return events, 200
 
 
-# Each id is one datastore round-trip under the write lock, so an unbounded
-# list would let one request stall all event writes. Matches aw-server-rust.
+# The whole list is deleted under the write lock, so an unbounded list would
+# let one request stall all event writes. Matches aw-server-rust.
 MAX_BULK_DELETE_IDS = 10_000
 
 

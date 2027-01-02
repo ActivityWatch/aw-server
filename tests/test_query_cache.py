@@ -308,6 +308,31 @@ def test_bulk_delete_invalidates_overlapping(api):
     assert api.query_cache.stats()["hits"] == 1
 
 
+def test_failed_bulk_delete_leaves_nothing_stale(api, monkeypatch):
+    first, second = [
+        api.create_events(
+            BUCKET,
+            [Event(timestamp=DAY2[0] + timedelta(hours=h), duration=30, data={})],
+        )[0]
+        for h in (2, 4)
+    ]
+    assert total(api, DAY2) == 60
+    api.last_event[BUCKET] = second
+    storage = api.db.storage_strategy
+    delete = storage.delete
+
+    def fail_after_first(bucket_id, event_id):
+        if event_id != first.id:
+            raise OSError("disk I/O error")
+        return delete(bucket_id, event_id)
+
+    monkeypatch.setattr(storage, "delete", fail_after_first)
+    with pytest.raises(OSError):
+        api.delete_events(BUCKET, [first.id, second.id])
+    assert total(api, DAY2) == 30
+    assert BUCKET not in api.last_event
+
+
 def test_replacing_event_by_id_invalidates_old_range(api):
     [ev] = api.create_events(
         BUCKET, [Event(timestamp=DAY2[0] + timedelta(hours=2), duration=30, data={})]

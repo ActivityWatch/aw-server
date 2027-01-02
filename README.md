@@ -12,11 +12,14 @@ ActivityWatch server, for secure storage and retrieval of all your Quantified Se
 
 ## Build and Install
 
-To install program and dependencies, Poetry is required. You'll want to activate a `venv` before building.
+To install program and dependencies, Poetry is required, and Node.js for the web interface. You'll want to activate a `venv` before building.
 
 ```bash
+git submodule update --init --recursive  # fetches the web interface
 make build
 ```
+
+Installing with `pip` from this repository gives you the server without its web interface.
 
 The `aw-server` binary should now be available to you in your PATH (if it is set correctly).
 

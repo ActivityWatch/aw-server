@@ -16,6 +16,7 @@ from flask import (
     send_from_directory,
 )
 from flask_cors import CORS
+from werkzeug.exceptions import NotFound
 from werkzeug.serving import BaseWSGIServer
 
 from . import auth, extension_cors, rest
@@ -35,6 +36,27 @@ app_folder = os.path.dirname(os.path.abspath(__file__))
 static_folder = os.path.join(app_folder, "static")
 
 root = Blueprint("root", __name__, url_prefix="/")
+
+# Shown in place of the dashboard. Says no path: anyone who can reach the port can
+# read it, and the path holds the user's name. The log has it.
+MISSING_WEBUI_HTML = """<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ActivityWatch: web interface missing</title>
+<h1>The web interface is missing</h1>
+<p>ActivityWatch's server is running, but the files of its web interface are missing
+or can't be read, so there is no dashboard to show.</p>
+<ul>
+<li><b>Installed from a download?</b> Quit ActivityWatch and install it again from
+<a href="https://activitywatch.net/downloads/">activitywatch.net/downloads</a>.
+What it has recorded is stored elsewhere and stays. If the files go missing again, look
+whether an antivirus program removes them.</li>
+<li><b>Installed with pip, or built from source?</b> The web interface has to be built, too. See
+<a href="https://docs.activitywatch.net/en/latest/installing-from-source.html">Installing from source</a>.</li>
+</ul>
+<p>The server's log names the folder where the files should be.</p>
+</html>
+"""
 
 
 class AWFlask(Flask):
@@ -130,7 +152,14 @@ class CustomJSONProvider(flask.json.provider.DefaultJSONProvider):
 
 @root.route("/")
 def static_root():
-    return current_app.send_static_file("index.html")
+    try:
+        return current_app.send_static_file("index.html")
+    except (NotFound, OSError) as e:
+        logger.error(
+            "The web interface can't be shown: "
+            f"no readable index.html in {current_app.static_folder} ({type(e).__name__})"
+        )
+        return MISSING_WEBUI_HTML, 503
 
 
 @root.route("/css/<path:path>")

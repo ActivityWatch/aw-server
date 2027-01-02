@@ -34,6 +34,7 @@ from .privacy_filter import SETTING_KEY as PRIVACY_FILTERS_KEY
 from .privacy_filter import PrivacyFilter
 from .profile import profile_from_env
 from .query_cache import QueryCache, event_range
+from .query_turns import QueryTurns
 from .settings import Settings
 from .surrogates import SurrogateSafeJSONEncoder, repair_surrogates
 
@@ -238,6 +239,7 @@ class ServerAPI:
         # Every write below must invalidate the cache (see query_cache.py).
         self.query_cache: Optional[QueryCache] = QueryCache() if query_cache else None
         self._write_lock = threading.RLock()
+        self._query_turns = QueryTurns()
         self.query_max_events = query_max_events
 
     def _invalidate(self, ranges) -> None:
@@ -887,9 +889,12 @@ class ServerAPI:
         Results for periods that ended a while ago are cached in memory unless
         ``cache`` is False (see query_cache.py for invalidation).
 
-        ``is_abandoned`` is polled between timeperiods and bucket fetches. Once
-        it returns True, the rest of the work is skipped by raising
-        QueryAbandoned. Periods finished by then stay cached for a retry.
+        Each period waits for its turn, see query_turns.py.
+
+        ``is_abandoned`` is polled while waiting, between timeperiods, and
+        between bucket fetches if the result can't be cached. Once it returns
+        True, the rest of the work is skipped by raising QueryAbandoned.
+        Periods finished by then stay cached for a retry.
         """
         query = "".join(query)
         qc = self.query_cache if cache else None
@@ -917,24 +922,34 @@ class ServerAPI:
             except iso8601.ParseError as e:
                 raise QueryException(f"Invalid timeperiod '{timeperiod}': {e}")
             period = (starttime, endtime)
-            db: Any = _EventBudget(
-                self.db, self.query_max_events, period, check_abandoned
-            )
             if (
                 qc is None
                 or not qc.cacheable(period)
                 or QueryCache.reads_outside_period(query)
             ):
-                result.append(query2.query(name, query, starttime, endtime, db))
+                with self._query_turns.turn(endtime - starttime, check_abandoned):
+                    db: Any = _EventBudget(
+                        self.db, self.query_max_events, period, check_abandoned
+                    )
+                    result.append(query2.query(name, query, starttime, endtime, db))
                 continue
             key = QueryCache.key(query, period, name)
             cached = qc.get(key)
             if cached is not None:
                 result.append(cached)
                 continue
-            started = qc.generation()
-            res = query2.query(name, query, starttime, endtime, db)
-            qc.put(key, period, res, started)
+            with self._query_turns.turn(endtime - starttime, check_abandoned):
+                # The same query may have been answered while this one waited.
+                res = qc.get(key)
+                if res is None:
+                    # Once started, it is finished even if the client leaves:
+                    # with the result in the cache, the retry gets through.
+                    db = _EventBudget(
+                        self.db, self.query_max_events, period, lambda: None
+                    )
+                    started = qc.generation()
+                    res = query2.query(name, query, starttime, endtime, db)
+                    qc.put(key, period, res, started)
             result.append(res)
         return result
 

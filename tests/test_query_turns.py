@@ -83,9 +83,13 @@ def test_leaving_the_line_passes_the_turn_on():
 
 def test_a_failing_query_gives_its_turn_back():
     turns = Line(at_once=1)
-    with pytest.raises(ValueError):
+
+    def fail():
         with turns.turn(nobody_leaves):
             raise ValueError
+
+    with pytest.raises(ValueError):
+        fail()
     with turns.turn(nobody_leaves):
         pass
 

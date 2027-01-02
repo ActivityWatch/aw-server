@@ -7,7 +7,7 @@ import traceback
 from datetime import datetime
 from functools import wraps
 from threading import Lock
-from typing import Callable, Dict, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Optional, Tuple, TypeVar
 from urllib.parse import urlsplit
 
 import iso8601
@@ -678,12 +678,26 @@ class LogResource(Resource):
 # SETTINGS
 
 
+def _settings_for_response(key: str, data: Any) -> Any:
+    # A setting's value is free-form data, so field names that clash once
+    # repaired are renamed instead of failing the read. The names of the
+    # settings themselves (the listing) are identifiers and stay strict.
+    if key:
+        return repair_surrogates(data, rename_collisions=True, in_data=True)
+    if isinstance(data, dict):
+        return {
+            k: repair_surrogates(v, rename_collisions=True, in_data=True)
+            for k, v in data.items()
+        }
+    return data
+
+
 @api.route("/0/settings", defaults={"key": ""})
 @api.route("/0/settings/<string:key>")
 class SettingsResource(Resource):
     def get(self, key: str):
         data = current_app.api.get_setting(key)
-        return jsonify(data)
+        return jsonify(_settings_for_response(key, data))
 
     def post(self, key: str):
         if not key:
@@ -702,4 +716,4 @@ class SettingsResource(Resource):
                 "path": path,
                 "errno": e.errno,
             }, 500
-        return data
+        return _settings_for_response(key, data)

@@ -7,7 +7,7 @@ U+FFFD on write and when serving events that were stored before this fix.
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from aw_core.models import Event
@@ -156,6 +156,46 @@ def test_heartbeat_after_stored_colliding_keys_starts_new_event(
     assert app.api.db[bucket].get_eventcount() == 2
 
 
+@pytest.mark.parametrize("isolated_api", ["peewee"], indirect=True)
+def test_stored_colliding_keys_can_still_be_read(
+    app, flask_client, isolated_api, monkeypatch
+):
+    # Stored by an older release: two field names that repair to the same one.
+    monkeypatch.setattr(app, "api", isolated_api)
+    isolated_api.create_bucket(BUCKET, "test", "currentwindow", "test")
+    ts = datetime(2026, 12, 1, 13, tzinfo=timezone.utc)
+    odd = {"a\ud83d": 1, f"a{REPLACEMENT}": 2, f"a{REPLACEMENT} (2)": 3}
+    isolated_api.db[BUCKET].insert(
+        [
+            Event(timestamp=ts, duration=1, data={"nested": [odd]}),
+            Event(timestamp=ts + timedelta(seconds=5), duration=1, data={"t": "ok"}),
+        ]
+    )
+    # No value is lost, and a name that needed no repair keeps its value
+    shown = {f"a{REPLACEMENT}": 2, f"a{REPLACEMENT} (2)": 3, f"a{REPLACEMENT} (3)": 1}
+
+    def check(events):
+        assert [e["data"] for e in events] == [{"t": "ok"}, {"nested": [shown]}]
+
+    base = f"/api/0/buckets/{BUCKET}"
+    r = flask_client.get(f"{base}/events")
+    assert r.status_code == 200, r.data
+    check(json.loads(r.data))
+    for path in (f"{base}/export", "/api/0/export"):
+        r = flask_client.get(path)
+        assert r.status_code == 200, r.data
+        check(json.loads(r.data)["buckets"][BUCKET]["events"])
+    r = flask_client.post(
+        "/api/0/query/",
+        json={
+            "timeperiods": ["2026-12-01T00:00:00+00:00/2026-12-02T00:00:00+00:00"],
+            "query": [f'RETURN = query_bucket("{BUCKET}");'],
+        },
+    )
+    assert r.status_code == 200, r.data
+    check(json.loads(r.data)[0])
+
+
 def test_query_result_is_served_strict(app, flask_client, bucket):
     # /api/0/query returns through Flask's JSON provider, not flask_restx.
     ts = datetime(2026, 12, 1, 14, tzinfo=timezone.utc)
@@ -210,6 +250,21 @@ def test_colliding_repaired_keys_are_rejected(flask_client, bucket, endpoint, ke
     assert r.status_code == 400, r.data
     assert "collid" in r.get_json()["message"].lower()
     assert flask_client.get(f"/api/0/buckets/{bucket}/events").get_json() == []
+
+
+@pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
+@pytest.mark.parametrize("ids", [("\ud800", "�"), ("�", "\ud800")])
+def test_bucket_listing_never_invents_a_bucket_id(
+    app, flask_client, isolated_api, monkeypatch, ids
+):
+    # Only field names inside event data are renamed. A bucket map key that
+    # clashes must not become "\ufffd (2)": no bucket has that ID.
+    monkeypatch.setattr(app, "api", isolated_api)
+    for bid in ids:
+        isolated_api.create_bucket(bid, "test", "currentwindow", "test")
+    r = flask_client.get("/api/0/buckets/")
+    assert r.status_code != 200, r.data
+    assert b"(2)" not in r.data
 
 
 @pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
@@ -316,12 +371,13 @@ def test_deep_valid_lists_are_accepted(flask_client, bucket, endpoint):
 
 
 def test_valid_non_bmp_skips_repair_fast_path(app, monkeypatch):
-    from aw_server import surrogates
+    from aw_server import server, surrogates
 
-    def fail_if_called(_obj):
+    def fail_if_called(*_args, **_kwargs):
         raise AssertionError("repair_surrogates must not run on valid non-BMP text")
 
     monkeypatch.setattr(surrogates, "repair_surrogates", fail_if_called)
+    monkeypatch.setattr(server, "repair_surrogates", fail_if_called)
 
     payload = {
         "emoji": "🎉 party 🚀 𝐬𝐬",
@@ -364,3 +420,26 @@ def test_may_hold_surrogate_ensure_ascii_false():
         may_hold_surrogate(json.dumps("\\ud83d\\ude80\ud835", ensure_ascii=False))
         is True
     )
+
+
+@pytest.mark.parametrize("isolated_api", ["memory"], indirect=True)
+def test_settings_with_clashing_field_names_can_be_saved_and_read(
+    app, flask_client, isolated_api, monkeypatch
+):
+    # The caller is the settings endpoint, whose value has no "data" wrapper.
+    monkeypatch.setattr(app, "api", isolated_api)
+    body = '{"a\\ud800": 1, "a\\ufffd": 2, "nested": [{"b\\udc00": 3, "b\\ufffd": 4}]}'
+    shown = {
+        "a�": 2,
+        "a� (2)": 1,
+        "nested": [{"b�": 4, "b� (2)": 3}],
+    }
+    r = _post_raw(flask_client, "/api/0/settings/example", body)
+    assert r.status_code == 200, r.data
+    assert json.loads(r.data) == shown
+    r = flask_client.get("/api/0/settings/example")
+    assert r.status_code == 200, r.data
+    assert json.loads(r.data) == shown
+    r = flask_client.get("/api/0/settings")
+    assert r.status_code == 200, r.data
+    assert json.loads(r.data)["example"] == shown

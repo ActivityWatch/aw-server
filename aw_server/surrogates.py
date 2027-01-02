@@ -58,24 +58,42 @@ def _repair_str(s: str) -> str:
         return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
-def repair_surrogates(obj: Any) -> Any:
-    """Repair strings and keys, rejecting key collisions rather than losing fields."""
+def repair_surrogates(
+    obj: Any, rename_collisions: bool = False, in_data: bool = False
+) -> Any:
+    """Repair strings and keys without ever losing a field.
+
+    Two keys can become equal once repaired. Writes reject that (ValueError).
+    Responses pass ``rename_collisions``: inside an event's ``data`` the repaired
+    key gets a suffix, so data that is already stored can still be read. Maps
+    keyed by an identifier (bucket IDs) are never renamed: an invented key would
+    name nothing a client can address. ``in_data`` marks ``obj`` as free-form
+    data from the start (a setting's value).
+    """
     if isinstance(obj, str):
         return _repair_str(obj)
     if isinstance(obj, dict):
         repaired = {}
         for key, value in obj.items():
-            key = _repair_str(key) if isinstance(key, str) else key
-            if key in repaired:
+            name = _repair_str(key) if isinstance(key, str) else key
+            if rename_collisions and in_data and name != key:
+                # A key that needed no repair keeps its name
+                base, n = name, 1
+                while name in obj or name in repaired:
+                    n += 1
+                    name = f"{base} ({n})"
+            elif name in repaired:
                 raise ValueError("Dictionary keys collide after surrogate repair")
-            repaired[key] = repair_surrogates(value)
+            repaired[name] = repair_surrogates(
+                value, rename_collisions, in_data or key == "data"
+            )
         return repaired
     if isinstance(obj, (list, tuple)):
         # Before Python 3.12 a comprehension adds a frame per list level,
         # halving the nesting depth accepted by the JSON decoder.
         repaired_list = []
         for value in obj:
-            repaired_list.append(repair_surrogates(value))
+            repaired_list.append(repair_surrogates(value, rename_collisions, in_data))
         return repaired_list
     return obj
 
@@ -122,4 +140,4 @@ class SurrogateSafeJSONEncoder(json.JSONEncoder):
             dumped = super().encode(o)
         if not may_hold_surrogate(dumped):
             return dumped
-        return super().encode(repair_surrogates(o))
+        return super().encode(repair_surrogates(o, rename_collisions=True))

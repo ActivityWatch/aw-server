@@ -1,11 +1,12 @@
 """
-Endpoint scoping for the moz-extension:// CORS wildcard.
+Endpoint scoping for the moz-extension:// and safari-web-extension:// CORS wildcards.
 
-Firefox assigns every extension its own random origin, so aw-server uses
-``moz-extension://*`` to allow aw-watcher-web without knowing the ID in advance.
-That wildcard also permits every other installed extension to reach the full API —
-including ``/api/0/export``, ``/api/0/import``, queries, and settings — with no
-host permission and therefore no install-time browser prompt naming ActivityWatch.
+Firefox and Safari assign every extension its own random origin, so aw-server uses
+``moz-extension://.*`` and ``safari-web-extension://.*`` to allow aw-watcher-web
+without knowing the ID in advance. Those wildcards also permit every other
+installed extension to reach the full API — including ``/api/0/export``,
+``/api/0/import``, queries, and settings — with no host permission and therefore
+no install-time browser prompt naming ActivityWatch.
 
 This module registers a ``before_request`` hook that restricts wildcard-matched
 extension origins to the three endpoints aw-watcher-web actually needs:
@@ -36,22 +37,22 @@ from flask import Flask, abort, request
 
 logger = logging.getLogger(__name__)
 
-_EXTENSION_SCHEME = "moz-extension://"
+_EXTENSION_SCHEMES = ("moz-extension://", "safari-web-extension://")
 
 
 def register(app: Flask, user_origins: List[str]) -> None:
     """Register the extension CORS scope hook on *app*.
 
     *user_origins* — origins the user configured explicitly (captured before
-    the built-in ``moz-extension://*`` wildcard is appended).  These are
+    the built-in extension wildcards are appended).  These are
     explicit opt-ins and bypass the scope narrowing.
     """
 
     @app.before_request
     def _restrict_extension_cors() -> Optional[object]:
         origin = request.headers.get("Origin", "")
-        if not origin.lower().startswith(_EXTENSION_SCHEME):
-            return None  # not a moz-extension origin — let flask-cors handle it
+        if not origin.lower().startswith(_EXTENSION_SCHEMES):
+            return None  # not an extension origin — let flask-cors handle it
 
         # flask-cors 4 treats strings containing regex metacharacters as regular
         # expressions and otherwise compares them case-insensitively. Keep this

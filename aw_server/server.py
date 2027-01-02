@@ -165,12 +165,13 @@ def _config_cors(cors_origins: List[str], testing: bool):
 
     # TODO: This could probably be more specific
     #       See https://github.com/ActivityWatch/aw-server/pull/43#issuecomment-386888769
-    cors_origins.append("moz-extension://*")
+    cors_origins.append("moz-extension://.*")
+    cors_origins.append("safari-web-extension://.*")
 
     # See: https://flask-cors.readthedocs.org/en/latest/
     CORS(current_app, resources={r"/api/*": {"origins": cors_origins}})
 
-    # Narrow the moz-extension wildcard to only the endpoints aw-watcher-web needs.
+    # Narrow the extension wildcards to only the endpoints aw-watcher-web needs.
     # See aw_server/extension_cors.py and ActivityWatch/aw-server-rust#637.
     extension_cors.register(current_app._get_current_object(), user_origins)
 
